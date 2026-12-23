@@ -134,9 +134,12 @@ static GLuint texture(GLint format, uint32_t w, uint32_t h, const void *data, GL
     if (glGetError()!=GL_NO_ERROR) { glDeleteTextures(1,&tex); return 0; }
     return tex;
 }
+static uint32_t framebuffer_px(uint32_t points, float scale) {
+    return (uint32_t)fminf(fmaxf(roundf(points*scale),1),MAX_IMAGE_DIM);
+}
 static bool configure_targets(UiGpu *g) {
-    uint32_t w=(uint32_t)fminf(fmaxf(roundf(g->width_pt*g->scale),1),MAX_IMAGE_DIM);
-    uint32_t h=(uint32_t)fminf(fmaxf(roundf(g->height_pt*g->scale),1),MAX_IMAGE_DIM);
+    uint32_t w=framebuffer_px(g->width_pt,g->scale);
+    uint32_t h=framebuffer_px(g->height_pt,g->scale);
     if (g->target_tex && w==g->px_w && h==g->px_h) return true;
     if (g->wl_window) wl_egl_window_resize(g->wl_window,w,h,0,0);
     if (g->target_tex) glDeleteTextures(1,&g->target_tex);
@@ -183,7 +186,11 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width, uint32_t height, flo
     } else {
         void *window;
         if (platform==EGL_PLATFORM_WAYLAND_KHR) {
-            g->wl_window=wl_egl_window_create(surf->wl_surface,g->width_pt,g->height_pt);
+            // EGL may allocate the first buffer before configure_targets can resize it.
+            // Wayland requires physical dimensions divisible by wl_surface.buffer_scale.
+            g->wl_window=wl_egl_window_create(surf->wl_surface,
+                framebuffer_px(g->width_pt,g->scale),framebuffer_px(g->height_pt,g->scale));
+            if (!g->wl_window) goto fail;
             window=g->wl_window;
         } else {
             window=(void *)&surf->xcb_window;

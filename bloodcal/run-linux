@@ -28,8 +28,8 @@ case ${BLOODCAL_RENDERER:-auto} in
     *) echo 'BLOODCAL_RENDERER must be auto or software' >&2; exit 2 ;;
 esac
 # The calendar's workspace rule can map a new window silently. Focus only
-# the process created by this notification, leaving existing drafts alone.
-if [[ ${1:-} == --reminder-open && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+# the newly launched window, leaving existing drafts alone.
+if [[ ( $# == 0 || ${1:-} == --reminder-open || ${1:-} == --quick-add ) && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
     target=$$
     (
         for _ in {1..40}; do

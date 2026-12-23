@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(dirname "$(readlink -f "$0")")
+tmp=$(mktemp -d)
+trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
+export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_CACHE_HOME=$tmp/cache XDG_STATE_HOME=$tmp/state
+unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
+if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+umask 077
+unset HYPRLAND_INSTANCE_SIGNATURE
+# Use an odd logical height like the tiled window on the laptop's 2x panel.
+printf 'output * mode 3408x2122 scale 2\ndefault_border none\n' > "$tmp/sway.conf"
+sway -c "$tmp/sway.conf" >"$tmp/sway.log" 2>&1 &
+sw=$!
+for _ in {1..60}; do [[ -S $tmp/wayland-1 ]] && break; sleep .1; done
+[[ -S $tmp/wayland-1 ]] || { cat "$tmp/sway.log"; exit 1; }
+export WAYLAND_DISPLAY=wayland-1
+for run in 1 2 3; do
+    WAYLAND_DEBUG=client "$root/run-linux" >"$tmp/wayland.log" 2>&1 &
+    pid=$!
+    sleep 1
+    kill -0 "$pid" || { tail -20 "$tmp/wayland.log"; exit 1; }
+    python3 - "$tmp/wayland.log" <<'PY'
+import pathlib, re, sys
+trace = pathlib.Path(sys.argv[1]).read_text()
+assert 'set_buffer_scale(2)' in trace
+sizes = re.findall(r'create_immed\(new id wl_buffer#\d+, (\d+), (\d+),', trace)
+if not sizes:
+    sizes = re.findall(r'create_buffer\(new id wl_buffer#\d+, \d+, (\d+), (\d+),', trace)
+assert sizes, 'No Wayland buffers recorded'
+assert all(int(w)%2 == int(h)%2 == 0 for w,h in sizes), sizes
+assert sizes[0] != ('940','690'), sizes
+assert ('3408','2122') in sizes, sizes
+print('First and tiled buffer sizes:', sizes[0], sizes[-1])
+PY
+    kill "$pid"
+    wait "$pid" || true
+    pid=
+done
