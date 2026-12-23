@@ -1,30 +1,32 @@
-# M1 Max desktop profile
+# M1 Max calendar comparison
 
-BloodCal used the M1 Max through Vulkan. The loader identified the Apple M1 Max (G13C C0), and the Aurora DRM counters recorded vertex and fragment work during navigation. The default launcher also opened a hardware-accelerated window under Hyprland.
+BloodCal at `7f53e2a` ran through wgpu and the Asahi Vulkan driver. Aurora recorded fragment work in every trial. Both applications drew event titles in month view. BloodCal used its local calendar with the OmaCal connection disabled.
 
-## Test conditions
+## Five runs per app
 
-- Apple M1 Max running ARM Linux with Aurora and Mesa Borealis. Blood 0.0.19 and wgpu-native 29.0.1.1.
-- Isolated Sway Wayland output at 845 × 1061 logical pixels with 2× scaling. Each app ran alone on the test output.
-- Each profile held the same 100 synthetic December 2026 events. No live account was connected. OmaCal 6.20.0 ran from its extracted AppImage with a private D-Bus session.
-- Startup measures the median of five launches until the compositor reported a mapped window. It includes launcher overhead and does not measure when all events finish drawing.
-- After a warm-up round trip, each app sat idle for 12 seconds, received 30 alternating next and previous month keys over six seconds, then settled for five seconds. We checked screenshots for December and January. CPU is a percentage of one core, measured over each interval. Memory readings are snapshots at the end of each interval.
-- Process totals include the window process and its descendants, including OmaCal's WebKit processes. They exclude launcher shells, the compositor and the isolated D-Bus session. Proportional set size (PSS) divides shared pages among processes. RSS can double-count shared pages.
+Values are medians with observed minimum and maximum in parentheses. In the [individual measurements](measurements.csv), `auto` means BloodCal with automatic renderer selection and `oma` means OmaCal 6.20.0.
 
-## Results
+| Metric | BloodCal | OmaCal |
+| --- | ---: | ---: |
+| Launch to mapped window | 60 ms (55–85) | 230 ms (219–237) |
+| Idle CPU | 0.00% | 0.50% (0.25–0.50) |
+| Month navigation CPU | 0.67% | 17.58% (17.22–17.93) |
+| Idle proportional memory, MiB | 36.47 (36.32–36.66) | 323.97 (321.69–335.48) |
+| Idle RSS, MiB | 50.27 (50.09–50.42) | 486.77 (484.67–499.55) |
+| Proportional memory one second after navigation, MiB | 36.47 (36.32–36.66) | 330.93 (328.49–342.72) |
+| Resident graphics allocations, MiB | 132.77 | 370.43 (364.61–380.39) |
+| Fragment engine time over idle and navigation, ms | 66.05 (60.98–67.25) | 23.21 (22.50–23.77) |
+| Idle threads | 4 | 90 (90–94) |
+| Processes | 1 | 3 |
 
-| Metric | BloodCal GPU | BloodCal software | OmaCal |
-| --- | ---: | ---: | ---: |
-| Median window map | 63 ms | 110 ms | 225 ms |
-| Idle CPU | 0.08% | 0.08% | 0.25% |
-| Navigation CPU | 0.33% | 71.95% | 17.38% |
-| Idle PSS | 33.7 MiB | 128.6 MiB | 322.9 MiB |
-| Idle RSS | 48.2 MiB | 176.5 MiB | 486.4 MiB |
-| PSS after settling | 33.7 MiB | 128.6 MiB | 330.3 MiB |
-| Idle threads | 4 | 27 | 77 |
+BloodCal used less CPU and process memory during this workload. It accumulated more GPU fragment time. These counters alone cannot establish frame rate, battery life or total energy use.
 
-Aurora also reported roughly 132 MiB of resident graphics allocations for BloodCal and 372 MiB for OmaCal, counting each DRM client once. GPU allocations use unified memory and can overlap with process mappings. Adding these numbers to PSS would risk double-counting.
+## How the comparison ran
 
-## Limits
+- Apple M1 Max, ARM Linux, Aurora and Mesa Borealis. Blood 0.0.19 and wgpu-native 29.0.1.1. Each application ran alone on an isolated Sway Wayland output at 845 × 1061 logical pixels with 2× scaling.
+- Each round launched BloodCal first and OmaCal second. Both calendars held 100 synthetic events with matching titles and start times in December 2026, in local JSON and SQLite respectively. OmaCal ran from its extracted AppImage with an isolated home and private D-Bus session. Its first-run startup preference prompt was visible.
+- Startup includes launcher overhead and ends when Sway reports a mapped window. Rendering and input readiness can take longer.
+- Each run visited January and returned to December for warm-up. After four seconds idle, the driver sent 15 pairs of next and previous month commands over six seconds, then waited one second. It used Page Down and Page Up in BloodCal and L and H in OmaCal. In all ten trials the January screenshot differed from December and the final image matched the starting image.
+- CPU uses one core as 100%. A zero means no CPU ticks were detected in that short interval. Process totals cover the window process and descendants including WebKit, excluding launchers, the compositor and session services. PSS apportions shared pages. RSS can count them multiple times. Aurora resident allocations sampled after warm-up count each DRM client once and may overlap process memory. Do not add them to PSS.
 
-This measures the current implementations. BloodCal draws a dot on each occupied day and lists the selected day's events. OmaCal lays out event titles throughout the month, has a fuller interface and runs a WebKit process tree. The isolated OmaCal profile also displayed a first-run startup preference prompt. A single navigation trial cannot establish battery life, frame rate, or performance at feature parity.
+The [earlier prototype profile](PROFILE-INITIAL.md) measured a simpler month view and used different sampling intervals. Neither test included live sync, connected account operations or background services. See the [feature comparison](PARITY.md) for differences that affect the workload.
