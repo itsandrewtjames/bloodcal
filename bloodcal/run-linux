@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
+export LD_LIBRARY_PATH="$prefix/lib:$prefix/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [[ -z ${VK_DRIVER_FILES:-} && -f "$prefix/usr/share/vulkan/icd.d/lvp_icd.json" ]]; then
+    export VK_DRIVER_FILES="$prefix/usr/share/vulkan/icd.d/lvp_icd.json"
+fi
+exec ./bloodcal "$@"

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.blood/bin:$HOME/.local/opt/bloodcal/usr/bin:$PATH"
+prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
+export LD_LIBRARY_PATH="$prefix/usr/lib:$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood check
+# Blood 0.0.19's external FFI compiler rejects the Linux UI host's ELF
+# library declarations. Stage the pinned sources with the UI host manifest.
+out="$PWD/bloodcal"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/app" "$stage/pkg"
+cp *.blood "$stage/app/"
+while read -r hash path; do
+    [[ $hash =~ ^[0-9a-f]{64}$ && $path =~ ^pkg/[a-z_]+(/[a-z_]+)?$ ]] || exit 1
+    mkdir -p "$stage/$path"
+    cp -R ".blood/pkgs/$hash/." "$stage/$path/"
+    chmod -R u+w "$stage/$path"
+done < <(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ { print hash,$2 }' package.lock)
+cd "$stage"
+# Build as one package with the UI host's FFI declarations.
+sed -n '/^    ffi:/,/^    } }/p' pkg/ui/package.blood >ffi
+sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["."|include_dirs: ["pkg/ui"|' ffi
+mkdir lib
+cp "$prefix/lib/libwgpu_native.so" lib/
+sed -i 's@-L/usr/local/lib@-Llib@g' ffi
+find pkg app -name package.blood -delete
+{ echo 'Package { name: "bloodcal", entry: "bloodcal.main"'; cat ffi; echo '}'; } >package.blood
+find pkg -name "*_tests.blood" -delete
+blood test -k bloodcal
+cp -R "$prefix/include/webgpu" pkg/ui/
+blood --db "$stage/gpu-store" build bloodcal.main -o "$out"

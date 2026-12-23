@@ -1,0 +1,121 @@
+namespace bloodcal
+
+@derive(Copy, Eq)
+enum Msg { Move(i64), Month(i64), Today }
+
+struct State {
+    day: std.time.Date
+    now: std.time.Date
+    theme: ui.Theme
+    events: Vec<Event>
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Move(n) => s.day = bloodcal.calendar.shift_day(s.day, n)
+        .Month(n) => s.day = bloodcal.calendar.shift_month(s.day, n)
+        .Today => s.day = s.now
+    }
+    move cmds
+}
+
+fn count_on(events: Vec<Event>, d: std.time.Date) -> u64 {
+    let count = 0u64
+    for e in events {
+        if bloodcal.calendar.same_day(d, e.date) { count += 1 }
+    }
+    count
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.all(24.0) })
+    let heading = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
+    let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
+    let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 15.0 } })
+    let center = v.style(ui.Style { color: .Some(s.theme.text), text_align: .Some(.Center) })
+    let cell = ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 7.0, text_align: .Some(.Center), font: ui.Font { size_pt: 16.0 } }
+    let standard = v.style(cell.clone())
+    let selected = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), ..cell.clone() })
+    let today_style = v.style(ui.Style { border_w: 2.0, border: .Some(s.theme.accent), ..cell.clone() })
+    let outside = v.style(ui.Style { bg: .Some(s.theme.bg), opacity: 0.56, ..cell })
+    let start = bloodcal.calendar.grid_start(s.day)
+    let delta = std.time.days_from_civil(start) - std.time.days_from_civil(s.day)
+    v.key(.Left, ui.Mods {}, .Move(-1))
+    v.key(.Right, ui.Mods {}, .Move(1))
+    v.key(.Up, ui.Mods {}, .Move(-7))
+    v.key(.Down, ui.Mods {}, .Move(7))
+    v.key(.PageUp, ui.Mods {}, .Month(-1))
+    v.key(.PageDown, ui.Mods {}, .Month(1))
+    v.key(.Home, ui.Mods {}, .Today)
+    v.col("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
+        v.row("toolbar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("month", "${std.time.month_long(s.day.month)} ${s.day.year}", .Fill, .Hug, heading)
+            v.button_box("prev", "Prev", .Hug, .Hug, standard, .Month(-1))
+            v.button_box("today", "Today", .Hug, .Hug, standard, .Today)
+            v.button_box("next", "Next", .Hug, .Hug, standard, .Month(1))
+        }
+        v.row("body", ui.Box { h: .Fill, gap: 22.0 }) { mut v =>
+            v.col("calendar", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                v.row("weekdays", ui.Box { gap: 6.0 }) { mut v =>
+                    for i in 0..7u64 {
+                        let d = bloodcal.calendar.shift_day(start, i.to_i64())
+                        v.text_box("name-${i}", std.time.weekday_short(std.time.weekday(d)), .Fill, .Hug, center)
+                    }
+                }
+                for row in 0..6u64 {
+                    v.row("week-${row}", ui.Box { gap: 6.0, h: .Fill }) { mut v =>
+                        for col in 0..7u64 {
+                            let index = (row * 7 + col).to_i64()
+                            let d = bloodcal.calendar.shift_day(start, index)
+                            let style = if bloodcal.calendar.same_day(d, s.day) { selected }
+                                else if bloodcal.calendar.same_day(d, s.now) { today_style }
+                                else if d.month != s.day.month { outside } else { standard }
+                            let mark = if count_on(s.events, d) > 0 { " •" } else { "" }
+                            v.button_box("day-${index}", "${d.day.to_i64()}${mark}", .Fill, .Fill, style, .Move(delta + index))
+                        }
+                    }
+                }
+            }
+            v.col("agenda", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 12.0 }) { mut v =>
+                v.text("weekday", std.time.weekday_long(std.time.weekday(s.day)), label)
+                v.text("date", "${std.time.month_long(s.day.month)} ${s.day.day.to_i64()}", heading)
+                if count_on(s.events, s.day) == 0 {
+                    v.text("empty", "No events scheduled", body)
+                }
+                v.scroll("events", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+                    for i in 0..s.events.len() {
+                        let event = s.events[i]
+                        if bloodcal.calendar.same_day(event.date, s.day) {
+                            v.text("time-${i}", event.time, label)
+                            v.text_box("title-${i}", event.title, .Fill, .Hug, body)
+                        }
+                    }
+                }
+            }
+        }
+        v.text("shortcuts", "Arrow keys   Move     /     PgUp   PgDn   Change month     /     Home   Today", body)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let events = match startup() {
+            .Exit(code) => return code
+            .Window(items) => move items
+        }
+        let d = bloodcal.calendar.today()
+        let state = State { day: d, now: d, theme: palette(), events: move events }
+        provide { ui.WindowHost } {
+            ui.run("BloodCal", 940.0, 610.0, move state, draw, on)
+        }
+    }
+}
+
+test "event markers match full dates" {
+    let d = std.time.parse_date("2026-12-22")?
+    let rows = Vec.new<Event>()
+    rows.push(Event { date: d, title: "Morning", time: "09:00" })
+    rows.push(Event { date: d, title: "Afternoon", time: "14:00" })
+    assert count_on(rows, d) == 2
+    assert count_on(rows, bloodcal.calendar.shift_month(d, 1)) == 0
+}

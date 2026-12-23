@@ -1,0 +1,63 @@
+namespace bloodcal.calendar;
+
+pub fn grid_start(d: std.time.Date) -> std.time.Date {
+    let first = std.time.add_days(d, 1 - d.day.to_i64())
+    let offset = match std.time.weekday(first) {
+        std.time.Weekday.Mon => 0,
+        std.time.Weekday.Tue => 1,
+        std.time.Weekday.Wed => 2,
+        std.time.Weekday.Thu => 3,
+        std.time.Weekday.Fri => 4,
+        std.time.Weekday.Sat => 5,
+        std.time.Weekday.Sun => 6,
+    }
+    std.time.add_days(first, -offset)
+}
+
+pub fn shift_month(d: std.time.Date, n: i64) -> std.time.Date {
+    std.time.add_months(d, n)
+}
+
+pub fn shift_day(d: std.time.Date, n: i64) -> std.time.Date {
+    std.time.add_days(d, n)
+}
+
+pub fn same_day(a: std.time.Date, b: std.time.Date) -> bool {
+    std.time.days_from_civil(a) == std.time.days_from_civil(b)
+}
+
+pub fn today() -> std.time.Date needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = try { std.time.local(stamp)? } catch {
+        std.sys.IoError { .. } => std.time.utc(stamp),
+    }
+    dt.date
+}
+
+test "grid starts on Monday" {
+    let monday = std.time.parse_date("2024-01-01")?
+    let sunday = std.time.parse_date("2024-01-07")?
+    assert same_day(grid_start(monday), monday)
+    assert same_day(grid_start(sunday), monday)
+    let first = std.time.parse_date("2024-05-01")?
+    let expected = std.time.parse_date("2024-04-29")?
+    assert same_day(grid_start(first), expected)
+    let later = std.time.parse_date("2024-05-27")?
+    assert same_day(grid_start(later), expected)
+}
+
+test "month shifts clamp and cross years" {
+    let jan = std.time.parse_date("2024-01-31")?
+    let feb = std.time.parse_date("2024-02-29")?
+    let dec = std.time.parse_date("2023-12-31")?
+    assert same_day(shift_month(jan, 1), feb)
+    assert same_day(shift_month(jan, -1), dec)
+}
+
+test "day shifts cross leap days and years" {
+    let feb = std.time.parse_date("2024-02-28")?
+    let march = std.time.parse_date("2024-03-01")?
+    assert same_day(shift_day(feb, 2), march)
+    assert same_day(shift_day(march, -2), feb)
+    assert !same_day(feb, march)
+}

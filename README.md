@@ -1,3 +1,5 @@
+> **BloodCal development branch** — [Build and run the native Blood calendar](bloodcal/README.md). The following documentation covers the original OmaCal application.
+
 # OmaCal
 
 **Site, downloads and the CLI guide: [omacal.app](https://omacal.app)**

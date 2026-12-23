@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export XDG_DATA_HOME
+XDG_DATA_HOME=$(mktemp -d)
+trap 'rm -rf "$XDG_DATA_HOME"' EXIT
+./run-linux add 2028-02-29 09:15 "Team review"
+[[ $(./run-linux list) == '1. 2028-02-29 09:15 Team review' ]]
+if ./run-linux add 2027-02-29 09:15 Invalid 2>/dev/null; then exit 1; fi
+if ./run-linux remove 2 2>/dev/null; then exit 1; fi
+./run-linux remove 1
+[[ -z $(./run-linux list) ]]
+file="$XDG_DATA_HOME/bloodcal/events.json"
+echo bad >"$file"
+if ./run-linux add 2028-02-29 09:15 Invalid 2>/dev/null; then exit 1; fi
+[[ $(cat "$file") == bad ]]
+echo "CLI smoke tests passed"

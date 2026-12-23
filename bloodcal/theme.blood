@@ -1,0 +1,94 @@
+namespace bloodcal
+
+fn dark_palette() -> ui.Theme {
+    ui.Theme {
+        bg: ui.Color.srgb(26, 27, 38, 1.0),
+        surface: ui.Color.srgb(36, 40, 59, 1.0),
+        border: ui.Color.srgb(65, 72, 104, 1.0),
+        text: ui.Color.srgb(169, 177, 214, 1.0),
+        muted: ui.Color.srgb(86, 95, 137, 1.0),
+        subtle: ui.Color.srgb(65, 72, 104, 1.0),
+        accent: ui.Color.srgb(122, 162, 247, 1.0),
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { .Some(c - 48u8) }
+    else if c >= 65u8 && c <= 70u8 { .Some(c - 55u8) }
+    else if c >= 97u8 && c <= 102u8 { .Some(c - 87u8) }
+    else { .None }
+}
+
+fn hex_color(value: str) -> Option<ui.Color> {
+    let s = value.trim()
+    if s.len() < 9 { return .None }
+    let quote = s.byte(0)
+    if (quote != 34u8 && quote != 39u8) || s.byte(1) != 35u8 || s.byte(8) != quote {
+        return .None
+    }
+    let .Some(a) = hex_digit(s.byte(2)) else { return .None }
+    let .Some(b) = hex_digit(s.byte(3)) else { return .None }
+    let .Some(c) = hex_digit(s.byte(4)) else { return .None }
+    let .Some(d) = hex_digit(s.byte(5)) else { return .None }
+    let .Some(e) = hex_digit(s.byte(6)) else { return .None }
+    let .Some(f) = hex_digit(s.byte(7)) else { return .None }
+    .Some(ui.Color.srgb(a * 16u8 + b, c * 16u8 + d, e * 16u8 + f, 1.0))
+}
+
+fn theme_color(contents: str, key: str) -> Option<ui.Color> {
+    for line in contents.lines() {
+        let parts = line.split("=")
+        if parts.len() >= 2 && parts[0].trim() == key {
+            return hex_color(parts[1])
+        }
+    }
+    .None
+}
+
+fn parse_palette(contents: str) -> ui.Theme {
+    let p = dark_palette()
+    ui.Theme {
+        bg: theme_color(contents, "background") ?? p.bg,
+        surface: theme_color(contents, "lighter_background") ?? p.surface,
+        border: theme_color(contents, "muted") ?? p.border,
+        text: theme_color(contents, "foreground") ?? p.text,
+        muted: theme_color(contents, "dark_foreground") ?? p.muted,
+        subtle: theme_color(contents, "selection") ?? p.subtle,
+        accent: theme_color(contents, "accent") ?? p.accent,
+    }
+}
+
+/// Load the current Omarchy palette from its local state directory.
+pub fn palette() -> ui.Theme needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    let root = if !state.is_empty() { state } else if !home.is_empty() { "${home}/.local/state" } else { "" }
+    if root.is_empty() { return dark_palette() }
+    let contents = try {
+        std.sys.Fs.read_text("${root}/omarchy/current/theme/colors.toml")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    parse_palette(contents)
+}
+
+test "valid theme colors accept uppercase and lowercase hex" {
+    let .Some(c) = hex_color("\"#Ff0080\" # comment") else { assert false; return }
+    assert c == ui.Color.srgb(255, 0, 128, 1.0)
+    assert hex_color("'#aBcDeF'").is_some()
+}
+
+test "invalid theme values use the dark fallback" {
+    assert hex_color("\"#12xx45\"").is_none()
+    assert hex_color("\"#123\"").is_none()
+    let p = parse_palette("background = \"#zzzzzz\"\naccent = \"#102030\"\n")
+    let fallback = dark_palette()
+    assert p.bg == fallback.bg
+    assert p.accent == ui.Color.srgb(16, 32, 48, 1.0)
+}
+
+test "theme keys match exactly" {
+    let p = parse_palette("dark_background = \"#010203\"\nbackground = \"#123456\"\n")
+    assert p.bg == ui.Color.srgb(18, 52, 86, 1.0)
+    assert parse_palette("").accent == dark_palette().accent
+}

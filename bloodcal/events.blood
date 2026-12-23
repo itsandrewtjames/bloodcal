@@ -1,0 +1,175 @@
+namespace bloodcal
+
+pub struct Event { date: std.time.Date, title: str, time: str }
+
+@derive(std.Json)
+struct StoredEvent { date: str, title: str, time: str }
+
+@derive(std.Json)
+struct StoredEvents { events: Vec<StoredEvent> }
+
+fn data_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
+        if x.starts_with("/") { return .Some(std.path.join(x, "bloodcal")) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.starts_with("/") { return .Some(std.path.join(home, ".local/share/bloodcal")) }
+    }
+    .None
+}
+
+fn valid_time(t: str) -> bool {
+    if t.len() != 5 { return false }
+    if t.byte(2) != 58 { return false }
+    for i in 0..5 {
+        if i != 2 && (t.byte(i) < 48 || t.byte(i) > 57) { return false }
+    }
+    let hour = (t.byte(0) - 48).to_u64() * 10 + (t.byte(1) - 48).to_u64()
+    let minute = (t.byte(3) - 48).to_u64() * 10 + (t.byte(4) - 48).to_u64()
+    hour < 24 && minute < 60
+}
+
+fn parse_event(date: str, title: str, time: str) -> Option<Event> {
+    if title.trim().is_empty() || !valid_time(time) { return .None }
+    let d = try { std.time.parse_date(date)? } catch { Malformed { .. } => return .None }
+    .Some(Event { date: d, title: title.clone(), time: time.clone() })
+}
+
+fn load_events(path: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try {
+        if !std.sys.Fs.exists(path)? { return .Some([]) }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => { std.sys.Stdio.eprintln("Could not read event storage."); return .None }
+    }
+    let stored = try { std.json.decode<StoredEvents>(raw)? } catch {
+        _ => { std.sys.Stdio.eprintln("Invalid event storage. Changes were not saved."); return .None }
+    }
+    let events = Vec.new<Event>()
+    for row in stored.events {
+        let .Some(event) = parse_event(row.date, row.title, row.time) else {
+            std.sys.Stdio.eprintln("Invalid event in storage. Changes were not saved.")
+            return .None
+        }
+        events.push(event)
+    }
+    .Some(events)
+}
+
+fn save_events(path: str, events: Vec<Event>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let rows = Vec.new<StoredEvent>()
+    for event in events {
+        rows.push(StoredEvent { date: std.time.format_date(event.date), title: event.title.clone(), time: event.time.clone() })
+    }
+    let json = std.json.encode(StoredEvents { events: rows })
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("Could not save event storage.") }
+    ok
+}
+
+fn output(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line))?; true } catch { _ => false }
+}
+
+fn list_events(events: Vec<Event>) needs { std.sys.Stdio } {
+    for i in 0..events.len() {
+        let e = events[i]
+        output("${i + 1}. ${std.time.format_date(e.date)} ${e.time} ${e.title}\n")
+    }
+}
+
+fn ensure_data_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = try { std.path.parent(dir)? } catch { NotFound {} => return false }
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        true
+    } catch { _ => false }
+    if ok { return true }
+    // Another process may have created the directory after the existence check.
+    try { std.sys.Fs.exists(dir)? } catch { _ => false }
+}
+
+fn mutate_events(dir: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "events.json")
+    let lockpath = std.path.join(dir, "events.lock")
+    if !ensure_data_dir(dir) { std.sys.Stdio.eprintln("Could not create event storage directory."); return false }
+    let fd = try {
+        std.sys.Fs.open(lockpath, .ReadWriteCreateNoFollow)?
+    } catch { _ => { std.sys.Stdio.eprintln("Could not open event storage."); return false } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { std.sys.Stdio.eprintln("Could not lock event storage."); return false }
+    let .Some(events) = load_events(path) else { return false }
+    if args[0] == "add" {
+        if args.len() < 4 { std.sys.Stdio.eprintln("Usage: add YYYY-MM-DD HH:MM TITLE"); return false }
+        let words = Vec.new<str>()
+        for i in 3..args.len() { words.push(args[i].clone()) }
+        let title = std.text.join(words, " ")
+        let .Some(event) = parse_event(args[1], title, args[2]) else {
+            std.sys.Stdio.eprintln("Invalid date, time, or title.")
+            return false
+        }
+        events.push(event)
+    } else {
+        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: remove INDEX"); return false }
+        let idx = try { std.num.parse_u64(args[1])? } catch { _ => 0 }
+        if idx == 0 || idx > events.len() { std.sys.Stdio.eprintln("Invalid event index."); return false }
+        let kept = Vec.new<Event>()
+        for i in 0..events.len() {
+            if i + 1 != idx { kept.push(events[i].clone()) }
+        }
+        return save_events(path, kept)
+    }
+    save_events(path, events)
+}
+
+enum Launch { Window(Vec<Event>), Exit(u8) }
+
+fn startup() -> Launch needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(dir) = data_dir() else {
+        std.sys.Stdio.eprintln("Set HOME or an absolute XDG_DATA_HOME to use event storage.")
+        return .Exit(1)
+    }
+    if args.is_empty() || (args[0] == "list" && args.len() == 1) {
+        let .Some(events) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
+        if args.is_empty() {
+            events.sort_by(|a, b| a.time.cmp(b.time))
+            return .Window(move events)
+        }
+        list_events(events)
+        return .Exit(0)
+    }
+    if args[0] == "add" || args[0] == "remove" {
+        if mutate_events(dir, args) { return .Exit(0) }
+        return .Exit(1)
+    }
+    std.sys.Stdio.eprintln("Usage: bloodcal [list | add YYYY-MM-DD HH:MM TITLE | remove INDEX]")
+    .Exit(2)
+}
+
+test "validates dates, times, and titles" {
+    assert parse_event("2024-02-29", "Meeting", "09:30").is_some()
+    assert parse_event("2025-02-29", "Meeting", "09:30").is_none()
+    assert parse_event("2024-02-29", "Meeting", "24:00").is_none()
+    assert parse_event("2024-02-29", "Meeting", "12:60").is_none()
+    assert parse_event("2024-02-29", "Meeting", "9:30").is_none()
+    assert parse_event("2024-02-29", "  ", "09:30").is_none()
+}
+
+test "event storage round trip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let .Some(e) = parse_event("2024-02-29", "Meeting \"A\"", "09:30") else { assert false; return }
+        let events = Vec.new<Event>()
+        events.push(e)
+        assert save_events("/events.json", events)
+        let .Some(loaded) = load_events("/events.json") else { assert false; return }
+        assert loaded.len() == 1
+        assert loaded[0].title == "Meeting \"A\""
+        assert loaded[0].time == "09:30"
+        assert std.time.format_date(loaded[0].date) == "2024-02-29"
+    }
+}
