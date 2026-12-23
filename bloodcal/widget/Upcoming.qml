@@ -22,6 +22,9 @@ BarWidget {
   readonly property var rows: grouped()
   Translations { id: tr; directory: Qt.resolvedUrl("i18n") }
 
+  // Omarchy routes keyboard requests to the widget on the focused display.
+  readonly property bool opened: page !== ""
+  function open() { if (page !== "agenda") toggle("agenda") }
   function close() { page = "" }
   function toggle(next) {
     if (page === next) { close(); return }
