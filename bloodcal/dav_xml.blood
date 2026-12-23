@@ -1,0 +1,121 @@
+namespace bloodcal
+
+fn dav_xml_unescape(s: str) -> str {
+    if s.starts_with("<![CDATA[") && s.ends_with("]]>") && s.len() >= 12 {
+        return s[9..(s.len() - 3)].clone()
+    }
+    s.replace("&#13;", "\r").replace("&#10;", "\n").replace("&#xD;", "\r")
+        .replace("&#xA;", "\n").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+fn dav_xml_name(tag: str) -> str {
+    let name = tag.trim().split(" ")[0].split("\t")[0].split("\r")[0].split("\n")[0]
+    let parts = name.split(":")
+    parts[parts.len() - 1].replace("/", "")
+}
+
+fn dav_xml_blocks(xml: str, wanted: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let depth = 0u64
+    let start = 0u64
+    let i = 0u64
+    while i < xml.len() {
+        if xml.byte(i) != 60 { i += 1; continue }
+        let end = i + 1
+        let quote = 0u8
+        while end < xml.len() {
+            let c = xml.byte(end)
+            if quote != 0 {
+                if c == quote { quote = 0 }
+            } else if c == 34 || c == 39 { quote = c }
+            else if c == 62 { break }
+            end += 1
+        }
+        if end >= xml.len() { return [] }
+        let tag = xml[(i + 1)..end].trim()
+        if !tag.is_empty() && !tag.starts_with("!") && !tag.starts_with("?") {
+            let closing = tag.starts_with("/")
+            let self_closing = tag.ends_with("/")
+            if dav_xml_name(tag) == wanted {
+                if closing {
+                    if depth > 0 {
+                        depth -= 1
+                        if depth == 0 { result.push(xml[start..i].clone()) }
+                    }
+                } else if self_closing {
+                    if depth == 0 { result.push("") }
+                } else {
+                    if depth == 0 { start = end + 1 }
+                    depth += 1
+                }
+            }
+        }
+        i = end + 1
+    }
+    if depth != 0 { return [] }
+    result
+}
+
+fn dav_xml_first(xml: str, name: str) -> str {
+    let blocks = dav_xml_blocks(xml, name)
+    if blocks.is_empty() { "" } else { dav_xml_unescape(blocks[0].trim()) }
+}
+
+fn dav_xml_href(xml: str, property: str) -> str {
+    let value = dav_xml_first(xml, property)
+    dav_xml_first(value, "href")
+}
+
+fn dav_origin(url: str) -> str {
+    let offset = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { return "" }
+    let i = offset
+    while i < url.len() && url.byte(i) != 47 && url.byte(i) != 63 && url.byte(i) != 35 {
+        let c = url.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 58) { return "" }
+        i += 1
+    }
+    if i == offset { return "" }
+    for j in i..url.len() {
+        let c = url.byte(j)
+        if c < 33 || c > 126 || c == 92 || c == 35 { return "" }
+    }
+    if offset == 7 && !url.starts_with("http://127.0.0.1:") && !url.starts_with("http://localhost:") { return "" }
+    url[0..i].clone()
+}
+
+fn dav_url(base: str, href: str, icloud: bool) -> str {
+    let origin = dav_origin(base)
+    if origin.is_empty() || href.is_empty() { return "" }
+    let url = if href.starts_with("https://") || href.starts_with("http://") { href.clone() }
+        else if href.starts_with("//") { return "" }
+        else if href.starts_with("/") { "${origin}${href}" }
+        else {
+            let slash = base.len()
+            while slash > origin.len() && base.byte(slash - 1) != 47 { slash -= 1 }
+            "${base[0..slash]}${href}"
+        }
+    let target = dav_origin(url)
+    if target.is_empty() { return "" }
+    if target == origin { return url }
+    if icloud && target.starts_with("https://") && target.ends_with(".icloud.com") { return url }
+    ""
+}
+
+test "DAV XML handles namespaces, attributes and escaped calendar data" {
+    let xml = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/a&amp;b</D:href><D:prop><C:calendar-data xmlns:C=\"x\">BEGIN:VCALENDAR&#13;\nA&amp;B</C:calendar-data></D:prop></D:response></D:multistatus>"
+    let responses = dav_xml_blocks(xml, "response")
+    assert responses.len() == 1
+    assert dav_xml_first(responses[0], "href") == "/a&b"
+    assert dav_xml_first(responses[0], "calendar-data") == "BEGIN:VCALENDAR\r\nA&B"
+    assert dav_xml_href("<d:current-user-principal><d:href>/p/</d:href></d:current-user-principal>", "current-user-principal") == "/p/"
+}
+
+test "DAV URLs keep credentials on the configured origin" {
+    assert dav_url("https://example.test/a/", "/b/", false) == "https://example.test/b/"
+    assert dav_url("https://example.test/a/", "https://other.test/", false).is_empty()
+    assert dav_url("https://caldav.icloud.com/", "https://p01-caldav.icloud.com/a/", true) == "https://p01-caldav.icloud.com/a/"
+    assert dav_url("https://caldav.icloud.com/", "https://icloud.com.evil.test/", true).is_empty()
+    assert dav_origin("http://example.test/").is_empty()
+    assert dav_origin("https://user:pass@example.test/").is_empty()
+}

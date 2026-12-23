@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(dirname "$(readlink -f "$0")")
+tmp=$(mktemp -d)
+trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
+export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_CACHE_HOME=$tmp/cache XDG_STATE_HOME=$tmp/state
+unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
+if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+umask 077
+mkdir -p "$tmp/data/bloodcal/google" "$tmp/bin"
+export PATH="$tmp/bin:$PATH"
+cat >"$tmp/bin/xdg-open" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" >> "$HOME/opened"
+SH
+chmod +x "$tmp/bin/xdg-open"
+echo '{"connected":true,"reminders":false}' >"$tmp/data/bloodcal/preferences.json"
+python3 - "$tmp/data/bloodcal/google/accounts.json" <<'PY'
+import datetime, json, sys
+today = datetime.date.today()
+events = []
+for i, url in enumerate(['https://meet.example.invalid/one', 'https://meet.example.invalid/two', 'file:///invalid', None]):
+    events.append(dict(id=f'event{i}', summary=f'Call {i}', hangoutLink=url,
+        start=dict(date=str(today)), end=dict(date=str(today + datetime.timedelta(days=1)))))
+cal = dict(id='work', summary='Work', accessRole='owner', events=events)
+account = dict(email='demo@example.invalid', access_token='', refresh_token='', expires_at=0, calendars=[cal])
+with open(sys.argv[1], 'w') as out:
+    json.dump(dict(accounts=[account]), out)
+PY
+printf 'output * mode 1280x800\ndefault_border none\n' > "$tmp/sway.conf"
+sway -c "$tmp/sway.conf" >"$tmp/sway.log" 2>&1 &
+sw=$!
+for _ in {1..60}; do [[ -S $tmp/wayland-1 ]] && break; sleep .1; done
+[[ -S $tmp/wayland-1 ]]
+export WAYLAND_DISPLAY=wayland-1
+"$root/run-linux" >"$tmp/app.log" 2>&1 &
+pid=$!
+sleep 1
+join_key() { wtype -M shift -k j -m shift -s 350; }
+key() { wtype -k "$1" -s 350; }
+join_key
+key j
+join_key
+key Return
+join_key
+key Escape
+join_key
+key j
+join_key
+key j
+join_key
+key n
+join_key
+printf 'https://meet.example.invalid/%s\n' one two two two >"$tmp/expected"
+diff -u "$tmp/expected" "$tmp/opened"
+echo 'Meeting shortcut passed for calendar, details, navigation, unsafe and absent links, and editor isolation.'

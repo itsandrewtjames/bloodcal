@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+python3 - <<'PY'
+import json
+import os
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as directory:
+    env = {**os.environ, "XDG_DATA_HOME": directory}
+
+    def call(*args, status=0):
+        result = subprocess.run(["./run-linux", *args, "--json"], env=env, text=True, capture_output=True)
+        assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
+        payload = json.loads(result.stdout)
+        assert payload["ok"] == (status == 0), payload
+        return payload.get("data", payload.get("error"))
+
+    created = call("events", "create", "--title", "Planning", "--date", "2026-12-23",
+                   "--start", "09:00", "--end", "10:00", "--repeat", "weekly",
+                   "--until", "2027-02-01", "--location", "Office")
+    assert created["eventId"] == 1 and created["recurring"]
+    rows = call("events", "list", "--from", "2026-12-23", "--to", "2026-12-31")
+    assert [row["date"] for row in rows] == ["2026-12-23", "2026-12-30"]
+    assert call("events", "show", "1")["title"] == "Planning"
+    call("events", "delete", "1", status=2)
+    call("events", "update", "1", "--title", "Changed", "--scope", "this",
+         "--occurrence", str(rows[1]["startMs"]))
+    rows = call("events", "list", "--from", "2026-12-23", "--to", "2026-12-31")
+    assert [row["title"] for row in rows] == ["Planning", "Changed"]
+    task = call("tasks", "add", "Pay bill", "--due", "2026-12-25")
+    call("tasks", "done", str(task["id"]))
+    assert call("tasks") == []
+    assert call("tasks", "--all")[0]["completed"]
+    call("tasks", "reopen", str(task["id"]))
+    assert call("search", "location: Office")["events"][0]["title"] == "Planning"
+    assert call("search", "pay")["tasks"][0]["summary"] == "Pay bill"
+    assert call("calendars")[0]["name"] == "Local"
+    assert call("doctor")["local"]
+    named = call("tasks", "list-create", "Home")
+    assert named["name"] == "Home"
+    call("tasks", "list-create", "home", status=2)
+    undated = call("tasks", "add", "Water plants", "--list", named["id"])
+    assert undated["due"] == "" and undated["list"] == "Home", undated
+    assert call("tasks", "--list", named["id"])[0]["id"] == undated["id"]
+    call("tasks", "edit", str(undated["id"]), "--due", "2027-01-05", "--at", "10:30")
+    call("tasks", "edit", str(undated["id"]), "--due", "none")
+    call("events", "create", "--title", "Unrelated", "--date", "2026-12-24", "--all-day")
+    assert any(x["id"] == named["id"] for x in call("tasks", "lists"))
+    call("tasks", "list-delete", named["id"])
+    moved = call("tasks", "--list", "local")
+    assert any(x["id"] == undated["id"] and x["due"] == "" for x in moved)
+    call("tasks", "list-delete", "local", status=2)
+    call("tasks", "add", "Invalid time", "--at", "12:00", status=2)
+    recurring = call("tasks", "add", "Weekly review", "--due", "2026-12-21",
+                     "--repeat", "weekly", "--days", "MO,WE", "--count", "3")
+    call("tasks", "done", str(recurring["id"]))
+    active = next(x for x in call("tasks") if x["id"] == recurring["id"])
+    assert active["due"] == "2026-12-23" and active["repeats"], active
+    call("tasks", "done", str(recurring["id"]))
+    active = next(x for x in call("tasks") if x["id"] == recurring["id"])
+    assert active["due"] == "2026-12-28", active
+    call("tasks", "done", str(recurring["id"]))
+    assert not any(x["id"] == recurring["id"] for x in call("tasks"))
+    assert sum(x["completed"] and x["summary"] == "Weekly review" for x in call("tasks", "--all")) == 3
+    call("tasks", "add", "Invalid repeat", "--repeat", "daily", status=2)
+    replacement = call("tasks", "list-create", "Home")
+    assert replacement["id"] != named["id"]
+
+    call("agenda", "--days", "0", status=2)
+    call("events", "create", "--title", "Invalid", "--date", "2026-02-30", "--all-day", status=2)
+    call("events", "create", "--title", "Invalid", "--date", "2026-12-23", "--all-day", "--guest", "a@b", status=2)
+    changed_id = rows[1]["eventId"]
+    assert changed_id != created["eventId"]
+    call("events", "delete", "1", "--scope", "all")
+    call("events", "update", "1", "--title", "Wrong row", status=4)
+    assert call("events", "show", str(changed_id))["title"] == "Changed"
+    call("events", "delete", str(changed_id))
+    call("tasks", "done", str(task["id"]))
+    removed = subprocess.run(["./run-linux", "remove", str(task["id"])], env=env)
+    assert removed.returncode == 0
+    added = call("events", "create", "--title", "New", "--date", "2026-12-23", "--all-day")
+    assert added["eventId"] > task["id"]
+    call("events", "show", str(task["id"]), status=4)
+    series = call("events", "create", "--title", "Overnight", "--date", "2026-12-21",
+                  "--start", "18:00", "--end", "09:00", "--end-date", "2026-12-22",
+                  "--repeat", "weekly", "--every", "2", "--days", "MO,WE", "--count", "4")
+    def overnight():
+        return [r for r in call("events", "list", "--from", "2026-12-20", "--to", "2027-02-10")
+                if r["title"] in ("Overnight", "Later")]
+    series_rows = overnight()
+    assert [r["date"] for r in series_rows] == ["2026-12-21","2026-12-23","2027-01-04","2027-01-06"], series_rows
+    call("events","update",str(series["eventId"]),"--title","Later","--scope","following",
+         "--occurrence",str(series_rows[2]["startMs"]))
+    assert [r["title"] for r in overnight()] == ["Overnight","Overnight","Later","Later"], overnight()
+    assert overnight()[-1]["endDate"] == "2027-01-07", overnight()
+    env["TZ"] = "UTC"
+    zoned = call("events","create","--title","Tokyo","--date","2027-01-04",
+                 "--start","08:30","--end","10:30","--zone","Asia/Tokyo")
+    assert (zoned["date"],zoned["time"],zoned["endDate"],zoned["endTime"]) == (
+        "2027-01-03","23:30","2027-01-04","01:30"), zoned
+    call("events","create","--title","Invalid","--date","2027-03-14","--start","02:30",
+         "--end","03:30","--zone","America/New_York",status=2)
+print("Local command smoke tests passed")
+PY

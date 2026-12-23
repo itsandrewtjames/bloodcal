@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+bin=${BLOODCAL_BIN:-"$PWD/bloodcal"}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/data"
+cat > "$tmp/client.json" <<'JSON'
+{"installed":{"client_id":"test-client","client_secret":"test-secret"}}
+JSON
+cat > "$tmp/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+config=$(cat)
+if [[ ${GOOGLE_TEST_FAIL:-} == 1 ]]; then exit 22; fi
+case "$config" in
+  *oauth2.googleapis.com/token*)
+    [[ "$config" == *code_verifier=* || "$config" == *grant_type=refresh_token* ]]
+    printf '%s\n200' '{"access_token":"test-access","refresh_token":"test-refresh","expires_in":3600}' ;;
+  *calendarList*)
+    printf '%s\n200' '{"items":[{"id":"me@example.com","summary":"Work","accessRole":"owner","primary":true,"selected":true}]}' ;;
+  *'/events?sendUpdates=none'*)
+    [[ "$config" == *'request = "POST"'* && "$config" == *'Test create'* ]]
+    printf '{}\n200' ;;
+  *'/events/event123?sendUpdates=all'*)
+    echo response >> "$XDG_DATA_HOME/submits"
+    if [[ ${FAIL_AFTER_SUBMIT:-} == 1 ]]; then exit 22; fi
+    [[ "$config" == *'If-Match:'* && "$config" == *'attendeesOmitted'* && "$config" == *'accepted'* ]]
+    printf '{}\n200' ;;
+  *'/events/event123?sendUpdates=none'*)
+    [[ "$config" == *'If-Match:'* && "$config" == *'request = "DELETE"'* ]]
+    printf '\n204' ;;
+  *'/events?'*)
+    if [[ ${GOOGLE_TEST_NOTICES:-} == 1 ]]; then
+      case ${GOOGLE_TEST_NOTICE_PHASE:-initial} in
+        initial) printf '%s\n200' '{"items":[{"id":"future","etag":"v1","summary":"Future invite","organizer":{"email":"host@example.com"},"start":{"date":"2099-12-22"},"end":{"date":"2099-12-23"},"attendees":[{"email":"me@example.com","self":true,"responseStatus":"needsAction"}]}]}' ;;
+        moved) printf '%s\n200' '{"items":[{"id":"future","etag":"v2","summary":"Future invite","organizer":{"email":"host@example.com"},"start":{"date":"2099-12-24"},"end":{"date":"2099-12-25"},"attendees":[{"email":"me@example.com","self":true,"responseStatus":"accepted"}]}]}' ;;
+        retry) printf '%s\n200' '{"items":[{"id":"retry","etag":"v1","summary":"Retry invite","organizer":{"email":"host@example.com"},"start":{"date":"2099-12-26"},"end":{"date":"2099-12-27"},"attendees":[{"email":"me@example.com","self":true,"responseStatus":"needsAction"}]}]}' ;;
+      esac
+      exit
+    fi
+    printf '%s\n200' '{"items":[{"id":"event123","etag":"\"version1\"","summary":"Meeting","start":{"date":"2026-12-22"},"end":{"date":"2026-12-24"},"attendees":[{"email":"me@example.com","self":true}]}]}' ;;
+  *) exit 22 ;;
+esac
+CURL
+cat > "$tmp/bin/notify-send" <<'NOTIFY'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == -- ]]
+printf '%s | %s\n' "$2" "$3" >> "$GOOGLE_TEST_NOTIFICATION_LOG"
+[[ ${GOOGLE_TEST_NOTIFY_FAIL:-} != 1 ]]
+NOTIFY
+cat > "$tmp/bin/xdg-open" <<'BROWSER'
+#!/usr/bin/env bash
+set -euo pipefail
+url=$1
+port=$(printf '%s' "$url" | sed -n 's/.*redirect_uri=http%3A%2F%2F127.0.0.1%3A\([0-9]*\)%2F.*/\1/p')
+state=${url#*state=}
+state=${state%%&*}
+[[ -n "$port" && "$url" == *code_challenge_method=S256* ]]
+/usr/bin/curl --noproxy '*' --silent "http://127.0.0.1:$port/?code=test-code&state=$state" >/dev/null 2>&1 &
+BROWSER
+cat > "$tmp/bin/secret-tool" <<'KEYRING'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  store) cat > "$GOOGLE_TEST_KEYRING" ;;
+  lookup) cat "$GOOGLE_TEST_KEYRING" ;;
+  *) exit 1 ;;
+esac
+KEYRING
+chmod +x "$tmp/bin/"*
+export PATH="$tmp/bin:$PATH" XDG_DATA_HOME="$tmp/data" GOOGLE_TEST_KEYRING="$tmp/keyring"
+export GOOGLE_TEST_NOTIFICATION_LOG="$tmp/notifications"
+unset DBUS_SESSION_BUS_ADDRESS
+"$bin" google setup "$tmp/client.json" >/dev/null
+"$bin" google login >/dev/null
+"$bin" google accounts | grep -Fx 'me@example.com'
+"$bin" google sync >/dev/null
+grep -q 'Meeting' "$tmp/data/bloodcal/google/accounts.json"
+[[ $(stat -c '%a' "$tmp/data/bloodcal/google") == 700 ]]
+[[ $(stat -c '%a' "$tmp/data/bloodcal/google/accounts.json") == 600 ]]
+echo '{"connected":true}' > "$tmp/data/bloodcal/preferences.json"
+dest=$("$bin" calendars --json | python3 -c 'import sys,json; print(next(c["id"] for c in json.load(sys.stdin)["data"] if c["id"].startswith("google:")))')
+event=$("$bin" events list --from 2026-12-22 --to 2026-12-24 --json | python3 -c 'import sys,json;print(json.load(sys.stdin)["data"][0]["sourceId"])')
+"$bin" events create --calendar "$dest" --title 'Test create' --date 2026-12-28 --all-day
+"$bin" events respond "$event" yes
+"$bin" events delete "$event"
+"$bin" outbox respond "$event" yes
+if "$bin" outbox respond "$event" yes; then exit 1; fi
+if GOOGLE_TEST_FAIL=1 "$bin" sync >/dev/null 2>&1; then exit 1; fi
+"$bin" outbox | grep -q Queued
+"$bin" sync >/dev/null
+[[ $(wc -l < "$XDG_DATA_HOME/submits") == 2 ]]
+"$bin" outbox respond "$event" yes
+if FAIL_AFTER_SUBMIT=1 "$bin" sync >/dev/null 2>&1; then exit 1; fi
+if "$bin" sync >/dev/null 2>&1; then exit 1; fi
+[[ $(wc -l < "$XDG_DATA_HOME/submits") == 3 ]]
+pending=$("$bin" outbox | python3 -c 'import sys,json; w,=json.load(sys.stdin)["writes"];assert "Check server" in w["status"];print(w["id"])')
+"$bin" outbox remove "$pending"
+"$bin" sync >/dev/null
+GOOGLE_TEST_NOTICES=1 "$bin" google sync >/dev/null
+GOOGLE_TEST_NOTICES=1 "$bin" google sync >/dev/null
+[[ $(wc -l < "$GOOGLE_TEST_NOTIFICATION_LOG") == 1 ]]
+grep -q 'Invitation.*Future invite' "$GOOGLE_TEST_NOTIFICATION_LOG"
+GOOGLE_TEST_NOTICES=1 GOOGLE_TEST_NOTICE_PHASE=moved "$bin" google sync >/dev/null
+GOOGLE_TEST_NOTICES=1 GOOGLE_TEST_NOTICE_PHASE=moved "$bin" google sync >/dev/null
+[[ $(wc -l < "$GOOGLE_TEST_NOTIFICATION_LOG") == 2 ]]
+grep -q 'Meeting rescheduled.*Future invite' "$GOOGLE_TEST_NOTIFICATION_LOG"
+GOOGLE_TEST_NOTICES=1 GOOGLE_TEST_NOTICE_PHASE=retry GOOGLE_TEST_NOTIFY_FAIL=1 "$bin" google sync >/dev/null
+GOOGLE_TEST_NOTICES=1 GOOGLE_TEST_NOTICE_PHASE=retry "$bin" google sync >/dev/null
+GOOGLE_TEST_NOTICES=1 GOOGLE_TEST_NOTICE_PHASE=retry "$bin" google sync >/dev/null
+[[ $(grep -c 'Invitation.*Retry invite' "$GOOGLE_TEST_NOTIFICATION_LOG") == 2 ]]
+if GOOGLE_TEST_FAIL=1 "$bin" google sync >/dev/null 2>&1; then exit 1; fi
+grep -q 'Future invite' "$tmp/data/bloodcal/google/accounts.json"
+"$bin" google logout me@example.com >/dev/null
+mkdir -p "$tmp/keyring-data"
+export XDG_DATA_HOME="$tmp/keyring-data" DBUS_SESSION_BUS_ADDRESS=mock
+"$bin" google setup "$tmp/client.json" >/dev/null
+"$bin" google login >/dev/null
+"$bin" google sync >/dev/null
+grep -q 'Meeting' "$tmp/keyring-data/bloodcal/google/accounts.json"
+if grep -Eq 'test-secret|test-access|test-refresh' "$tmp/keyring-data/bloodcal/google/accounts.json"; then exit 1; fi
+grep -q 'test-refresh' "$GOOGLE_TEST_KEYRING"
+"$bin" google logout me@example.com >/dev/null
+printf 'Google OAuth, sync, storage and keyring tests passed.\n'

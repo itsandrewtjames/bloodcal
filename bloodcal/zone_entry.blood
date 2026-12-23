@@ -1,0 +1,37 @@
+namespace bloodcal
+
+// Convert each endpoint independently. A daylight-saving transition can
+// change the time between the endpoints even for a single-day meeting.
+fn zone_local(day: std.time.Date, time: str, zone: str) -> Option<IcsStamp> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(instant) = dav_zone_instant(day, time, zone) else { return .None }
+    let local = try { std.time.local(instant)? } catch { _ => return .None }
+    .Some(IcsStamp { date: local.date, time: std.time.format_civil(local, "%H:%M"), all_day: false })
+}
+
+fn localize_event(e: Event, zone: str) -> Option<Event> needs { std.sys.Fs, std.sys.Clock } {
+    if zone.is_empty() { return .Some(e.clone()) }
+    if e.all_day || e.undated || !e.repeat.is_empty() || !dav_zone_name(zone) { return .None }
+    let .Some(start) = zone_local(e.date, e.time, zone) else { return .None }
+    let value = Event { date: start.date, time: start.time.clone(), end_date: "", ..e.clone() }
+    if !e.end_time.is_empty() {
+        let .Some(end) = zone_local(last_day(e), e.end_time, zone) else { return .None }
+        value.end_time = end.time.clone()
+        if day_no(end.date) != day_no(start.date) { value.end_date = std.time.format_date(end.date) }
+    } else if span_days(e) != 0 { return .None }
+    if !cli_valid_event(value) { return .None }
+    .Some(value)
+}
+
+fn convert_editor(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(input) = editor_value(s.editor) else { s.notice = editor_error(s.editor); return }
+    let .Some(local) = localize_event(input, s.editor.zone.value.trim()) else {
+        s.notice = "Check the zone and times. Conversion requires a single timed event or task."
+        return
+    }
+    s.editor.date.set(std.time.format_date(local.date))
+    s.editor.time.set(local.time)
+    s.editor.end.set(local.end_time)
+    s.editor.end_date.set(local.end_date)
+    s.editor.zone.set("")
+    s.notice = "Converted to local time. Review the date and time before saving."
+}

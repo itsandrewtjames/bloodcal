@@ -1,0 +1,95 @@
+namespace bloodcal
+
+fn minute_in_day(value: str) -> i64 {
+    if !valid_time(value) { return -1 }
+    ((value.byte(0) - 48).to_i64() * 10 + (value.byte(1) - 48).to_i64()) * 60 +
+        (value.byte(3) - 48).to_i64() * 10 + (value.byte(4) - 48).to_i64()
+}
+
+fn clock_text(minutes: i64) -> str {
+    let hour = minutes / 60
+    let minute = minutes % 60
+    let h = if hour < 10 { "0${hour}" } else { "${hour}" }
+    let m = if minute < 10 { "0${minute}" } else { "${minute}" }
+    "${h}:${m}"
+}
+
+fn moved_event(e: Event, date: std.time.Date, hour: i64) -> Option<Event> {
+    if hour < -1 || hour > 23 { return .None }
+    let result = on_date(e, date)
+    if hour >= 0 {
+        let prev = minute_in_day(e.time)
+        let duration = if e.all_day { 60 } else if e.end_time.is_empty() { 0 } else { minute_in_day(e.end_time) - prev }
+        let start = hour * 60 + (if prev < 0 { 0 } else { prev % 60 })
+        if duration < 0 || start + duration >= 1440 { return .None }
+        result.all_day = false
+        result.time = clock_text(start)
+        result.end_time = if duration == 0 { "" } else { clock_text(start + duration) }
+    }
+    .Some(result)
+}
+
+fn preview_drop(mut s: State, i: u64, d: std.time.Date, hour: i64) needs { std.sys.Process, std.sys.Env } {
+    if i >= s.events.len() { return }
+    let e = whole_event(s.events[i])
+    if e.read_only { s.notice = "Subscribed calendars are read-only."; return }
+    let original = e.clone()
+    if original.remote && !original.can_edit {
+        s.notice = "This item cannot be moved from BloodCal."
+        return
+    }
+    let .Some(item) = moved_event(original, d, hour) else {
+        s.notice = "The new time would cross midnight. Choose an earlier hour."
+        return
+    }
+    s.single = !original.remote && !original.repeat.is_empty()
+    if s.single { item.repeat = ""; item.every = ""; item.days = ""; item.count = ""; item.until = ""; item.excluded = ""; item.id = "" }
+    s.editor = edit_event(item)
+    if original.remote { s.editor.original = original.clone() }
+    else { s.editor.original.date = original.date }
+    s.editing = true
+    s.selected = i
+    s.panel = "edit"
+    s.notice = if s.single { "Save to move only this occurrence." } else { "Review the new date and time before saving." }
+}
+
+test "dragging preserves duration and refuses overnight truncation" {
+    let day = std.time.parse_date("2026-12-23")?
+    let e = Event { date: day, title: "Lunch", time: "12:15", end_time: "13:20" }
+    let .Some(shifted) = moved_event(e, std.time.add_days(day, 1), 14) else { assert false; return }
+    assert shifted.time == "14:15" && shifted.end_time == "15:20"
+    assert shifted.date.day == 24
+    assert moved_event(e, day, 23).is_none()
+}
+
+fn resize_drag(ev: ui.DragEvent, i: u64, duration: i64, scale: f32) -> Option<Msg> {
+    if !view_drag_ended(ev) || scale <= 0.0 { return .None }
+    let steps = (std.f32.abs(ev.dy) * 4.0 / scale + 0.5).to_i64()
+    if steps == 0 { return .None }
+    let changed = duration + (if ev.dy < 0.0 { -15 } else { 15 }) * steps
+    .Some(.Resize(i, if changed < 15 { 15 } else { changed }))
+}
+
+fn preview_resize(mut s: State, i: u64, duration: i64) needs { std.sys.Process, std.sys.Env } {
+    if i >= s.events.len() { return }
+    let e = s.events[i]
+    if e.task || e.all_day || e.read_only || !e.segment_start.is_empty() || (e.remote && !e.can_edit) { return }
+    let end = minute_in_day(e.time) + duration
+    if end >= 1440 { s.notice = "Use the editor to extend the event past midnight."; return }
+    preview_drop(mut s, i, e.date, -1)
+    s.editor.end.set(clock_text(end))
+    s.notice = if s.single { "Review the new end time for this occurrence." } else { "Review the new end time." }
+}
+
+test "resize snaps to quarters using the current zoom and preserves a minimum duration" {
+    let ev = ui.DragEvent { kind: .End, x: 10.0, y: 25.0, dx: 0.0, start_x: 10.0, start_y: 1.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 80.0, h: 7.0 }, dy: 24.0 }
+    let .Some(.Resize(i, n)) = resize_drag(ev, 5, 60, 96.0) else { assert false; return }
+    assert i == 5 && n == 75
+    let .Some(.Resize(_, small)) = resize_drag(ui.DragEvent { dy: -96.0, ..ev }, 5, 60, 48.0) else { assert false; return }
+    assert small == 15
+}
+
+fn period_swipe(ev: ui.DragEvent) -> Option<Msg> {
+    if !(ev.kind is .End) || std.f32.abs(ev.dx) < 48.0 || std.f32.abs(ev.dx) < 2.0 * std.f32.abs(ev.dy) { return .None }
+    .Some(.Period(if ev.dx < 0.0 { 1 } else { -1 }))
+}

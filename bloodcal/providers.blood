@@ -1,0 +1,72 @@
+namespace bloodcal
+
+struct Destination { id: str, summary: str }
+
+fn destinations() -> Vec<Destination> needs { std.sys.Fs, std.sys.Env } {
+    let out = google_destinations()
+    for d in dav_destinations() { out.push(d.clone()) }
+    out
+}
+
+fn provider_rows() -> Vec<Event> needs { std.sys.Fs, std.sys.Env } {
+    let rows = Vec.new<Event>()
+    for e in google_events() { rows.push(Event { remote: true, ..e.clone() }) }
+    for e in dav_events() { rows.push(Event { remote: true, ..e.clone() }) }
+    rows
+}
+
+fn provider_save(action: str, e: Event, dest: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if e.read_only { return false }
+    if action != "create" && (!e.remote || !e.can_edit) { return false }
+    if action == "create" {
+        let item = Event { id: dest.clone(), ..e.clone() }
+        if dest.starts_with("google:") { return google_write(action, item) }
+        if dest.starts_with("dav:") { return dav_write(action, item) }
+        return false
+    }
+    if (dest.is_empty() && e.id.starts_with("google:")) { return google_write(action, e) }
+    if (dest.is_empty() && e.id.starts_with("dav:")) { return dav_write(action, e) }
+    false
+}
+
+fn sync_calendars(dir: str) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let status = subscription_command(["sync"], dir)
+    if google_ready() && google_cli(["google", "sync"]) != 0 { status = 4 }
+    if dav_ready() && dav_cli(["dav", "sync"]) != 0 { status = 4 }
+    status
+}
+
+// Provider identifiers include the revision the caller actually saw. Never
+// substitute a newer revision when an old command is repeated.
+fn remote_row(id: str) -> Option<Event> needs { std.sys.Fs, std.sys.Env } {
+    for e in provider_rows() { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+fn remote_command(a: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let j = a.json
+    let action = a.words[1]
+    let .Some(item) = remote_row(a.words[2]) else { return cli_fail(j, "stale", "Reload the calendar and use the current sourceId.", 6) }
+    let ok = false
+    if a.words[0] == "tasks" && item.task && a.words.len() == 3 && cli_allowed(a, []) && (action == "done" || action == "reopen") {
+        ok = provider_save("update", Event { done: action == "done", ..item.clone() }, "")
+    } else if a.words[0] == "events" && !item.task {
+        if action == "respond" && a.words.len() == 4 && cli_allowed(a, []) && item.can_reply && item.id.starts_with("google:") {
+            let answer = a.words[3]
+            if answer != "yes" && answer != "no" && answer != "maybe" { return cli_fail(j, "usage", "Answer yes, no or maybe.", 2) }
+            ok = google_write(answer, item)
+        } else if action == "delete" && a.words.len() == 3 && cli_allowed(a, []) {
+            ok = provider_save("delete", item, "")
+        } else if action == "update" && a.words.len() == 3 && !a.flags.is_empty() &&
+                cli_allowed(a, ["--title","--location","--description","--date","--end-date","--start","--end","--reminder"]) {
+            let .Some(updated) = cli_change_fields(item, a) else { return cli_fail(j, "usage", "Invalid event update.", 2) }
+            ok = provider_save("update", updated, "")
+        } else { return cli_fail(j, "usage", "Unsupported event operation.", 2) }
+    } else { return cli_fail(j, "usage", "Unsupported provider operation.", 2) }
+    provider_result(ok, j)
+}
+
+fn provider_result(ok: bool, json: bool) -> u8 needs { std.sys.Stdio } {
+    if ok { return cli_ok("synced", json) }
+    cli_fail(json, "unconfirmed", "Provider write unconfirmed. Sync and check before retrying.", 6)
+}

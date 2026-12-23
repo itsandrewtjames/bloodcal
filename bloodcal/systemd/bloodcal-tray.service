@@ -1,0 +1,11 @@
+[Unit]
+Description=BloodCal status menu
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStart=%h/.local/bin/bloodcal tray
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

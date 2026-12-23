@@ -13,3 +13,8 @@ test-results/
 /build
 /.flatpak-builder
 /repo
+
+/bloodcal/bloodcal-engine
+/bloodcal/bloodcal-engine.new
+/ui/dist-bloodcal
+/src-tauri/gen/

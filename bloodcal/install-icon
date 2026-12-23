@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+prefix=${PREFIX:-$HOME/.local}
+# Keep the generic fallback out of hicolor so Papercraft owns its themed link.
+install -Dm644 bloodcal.svg "$prefix/share/pixmaps/bloodcal.svg"
+if [[ $prefix == "$HOME/.local" ]] && command -v omarchy-theme-set-icons >/dev/null; then
+    install -Dm644 bloodcal.svg.tpl "$HOME/.config/omarchy/icons/papercraft/bloodcal.svg.tpl"
+    omarchy-theme-set-icons
+fi

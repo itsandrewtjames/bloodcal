@@ -1,0 +1,502 @@
+namespace bloodcal
+
+struct CliFlag { name: str, value: str }
+struct CliArgs { words: Vec<str>, flags: Vec<CliFlag>, json: bool }
+
+@derive(std.Json)
+struct CliError { code: str, message: str }
+
+@derive(std.Json)
+struct CliRow {
+    eventId: u64, sourceId: str, title: str, date: str, time: str, endTime: str, endDate: str, allDay: bool,
+    location: str, description: str, calendar: str, recurring: bool, startMs: Option<i64>
+}
+
+@derive(std.Json)
+struct CliTask {
+    id: u64, sourceId: str, summary: str, notes: str, due: str, completed: bool, status: str,
+    list: str, listId: str, canWrite: bool, repeats: bool
+}
+
+@derive(std.Json)
+struct CliCalendar { id: str, name: str, supports_events: bool }
+
+fn cli_parse(args: Vec<str>) -> Option<CliArgs> {
+    let parsed = CliArgs { words: [], flags: [], json: false }
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            if parsed.json { return .None }
+            parsed.json = true
+        } else if a.starts_with("--") {
+            for flag in parsed.flags { if flag.name == a { return .None } }
+            if a == "--all" || a == "--all-day" {
+                parsed.flags.push(CliFlag { name: a.clone(), value: "" })
+            } else {
+                if i + 1 >= args.len() || args[i + 1].starts_with("--") { return .None }
+                i += 1
+                parsed.flags.push(CliFlag { name: a.clone(), value: args[i].clone() })
+            }
+        } else {
+            parsed.words.push(a.clone())
+        }
+        i += 1
+    }
+    .Some(parsed)
+}
+
+fn cli_has(a: CliArgs, name: str) -> bool {
+    for f in a.flags { if f.name == name { return true } }
+    false
+}
+
+fn cli_get(a: CliArgs, name: str) -> str {
+    for f in a.flags { if f.name == name { return f.value.clone() } }
+    ""
+}
+
+fn cli_allowed(a: CliArgs, allowed: Vec<str>) -> bool {
+    for f in a.flags {
+        let found = false
+        for name in allowed { if f.name == name { found = true; break } }
+        if !found { return false }
+    }
+    true
+}
+
+fn cli_fail(json: bool, code: str, message: str, status: u8) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let error = std.json.encode(CliError { code: code.clone(), message: message.clone() })
+        output("{\"ok\":false,\"error\":${error}}\n")
+    } else { std.sys.Stdio.eprintln(message) }
+    status
+}
+
+fn cli_ok<T: std.Json>(data: T, json: bool) -> u8 needs { std.sys.Stdio } {
+    let body = std.json.encode(data)
+    if json { output("{\"ok\":true,\"data\":${body}}\n") } else { output("${body}\n") }
+    0
+}
+
+fn cli_date(s: str) -> Option<std.time.Date> {
+    let d = try { std.time.parse_date(s)? } catch { _ => return .None }
+    .Some(d)
+}
+
+fn cli_id(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return 0 } }
+    try { std.num.parse_u64(s)? } catch { _ => 0 }
+}
+
+fn cli_local_ms(d: std.time.Date, t: str) -> Option<i64> needs { std.sys.Clock } {
+    if !valid_time(t) { return .None }
+    let days = day_no(d)
+    if days < -106750 || days > 106750 { return .None }
+    let h = (t.byte(0) - 48).to_i64() * 10 + (t.byte(1) - 48).to_i64()
+    let m = (t.byte(3) - 48).to_i64() * 10 + (t.byte(4) - 48).to_i64()
+    let civil = days * 1440 + h * 60 + m
+    let guess = civil
+    for _ in 0..3 {
+        if guess < -153722866 || guess > 153722866 { return .None }
+        let stamp = std.time.Timestamp { ns: guess * 60000000000 }
+        let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+        let local = day_no(dt.date) * 1440 + dt.time.hour.to_i64() * 60 + dt.time.minute.to_i64()
+        if local == civil { return .Some(guess * 60000) }
+        guess += civil - local
+    }
+    .None
+}
+
+fn cli_date_from_ms(ms: str) -> Option<std.time.Date> needs { std.sys.Clock } {
+    let n = try { std.num.parse_i64(ms)? } catch { _ => return .None }
+    if n < -9223372036854 || n > 9223372036854 { return .None }
+    let stamp = std.time.Timestamp { ns: n * 1000000 }
+    let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+    .Some(dt.date)
+}
+
+fn cli_row(e: Event) -> CliRow needs { std.sys.Clock } {
+    CliRow {
+        eventId: e.local_id, sourceId: e.id.clone(), title: e.title.clone(), date: std.time.format_date(e.date),
+        time: e.time.clone(), endTime: e.end_time.clone(), endDate: e.end_date.clone(), allDay: e.all_day,
+        location: e.location.clone(), description: e.notes.clone(),
+        calendar: if e.calendar.is_empty() { "Local" } else { e.calendar.clone() },
+        recurring: !e.repeat.is_empty(),
+        startMs: cli_local_ms(e.date, if e.all_day { "00:00" } else { e.time })
+    }
+}
+
+fn cli_task(e: Event) -> CliTask needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    CliTask { id: e.local_id, sourceId: e.id.clone(), summary: e.title.clone(), notes: e.notes.clone(),
+        due: if e.undated || (e.remote && day_no(e.date) == 0) { "" } else { std.time.format_date(e.date) }, completed: e.done,
+        status: if e.done { "completed" } else { "needs-action" },
+        list: if e.remote { e.calendar.clone() } else {
+            let item = find_task_list(load_task_lists(), task_list_id(e)) ?? default_task_list()
+            item.name.clone()
+        }, listId: if e.remote { e.calendar.clone() } else { task_list_id(e) }, canWrite: !e.read_only && (!e.remote || e.can_edit), repeats: !e.repeat.is_empty() }
+}
+
+fn cli_event_rows(events: Vec<Event>) -> Vec<CliRow> needs { std.sys.Clock } {
+    let rows = Vec.new<CliRow>()
+    for e in events { if !e.task { rows.push(cli_row(e)) } }
+    rows
+}
+
+fn cli_task_rows(events: Vec<Event>, all: bool) -> Vec<CliTask> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let rows = Vec.new<CliTask>()
+    for e in events { if e.task && (all || !e.done) { rows.push(cli_task(e)) } }
+    rows
+}
+
+fn cli_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    try { b.to_str()? } catch { _ => "" }
+}
+
+fn cli_help() -> str {
+    "BloodCal commands\n  agenda [--days N]\n  events list --from YYYY-MM-DD --to YYYY-MM-DD\n  events show ID\n  events create --title T --date D (--start HH:MM --end HH:MM | --all-day) [--zone IANA] [--location L] [--description N] [--end-date D] [--repeat daily|weekdays|weekly|monthly|yearly] [--every N] [--days MO,WE] [--count N] [--until D] [--reminder MIN]\n  events update ID [--title T] [--date D] [--start HH:MM] [--end HH:MM] [--location L] [--description N] [--scope this|following|all] [--occurrence MS]\n  events delete ID [--scope this|following|all] [--occurrence MS]\n  search QUERY\n  tasks [--all] [--list ID] | tasks lists | tasks list-create NAME | tasks list-delete ID | tasks add TITLE [--list ID] [--due D] [--at HH:MM] [--repeat R] [--every N] [--days MO,WE] [--count N] [--until D] | tasks done ID | tasks reopen ID | tasks edit ID [--title T] [--due D] [--at HH:MM] [--notes N]\n  calendars | doctor | cli-help\n  google setup CLIENT.json | google login | google sync | google accounts\n  dav setup caldav HTTPS_URL USER | dav setup icloud USER | dav sync | dav status\n  events respond SOURCE_ID yes|no|maybe\n  outbox [remove ID | respond SOURCE_ID yes|no|maybe] | snooze local:ID MINUTES\n  widget upcoming | tray | weather [LATITUDE LONGITUDE] | remind\n  import FILE.ics | export | migrate omacal ABSOLUTE_DATABASE_PATH\n  subscribe NAME HTTPS_URL | unsubscribe NAME | subscriptions | sync\n  Append --json for machine-readable output. IDs are permanent within the local calendar.\n"
+}
+
+fn cli_valid_event(e: Event) -> bool {
+    if !valid_series(e) { return false }
+    if e.title.trim().is_empty() || !valid_time(e.time) { return false }
+    if !e.end_time.is_empty() {
+        if !valid_time(e.end_time) { return false }
+        let later = false
+        for i in 0..5 {
+            if e.end_time.byte(i) != e.time.byte(i) {
+                later = e.end_time.byte(i) > e.time.byte(i)
+                break
+            }
+        }
+        if !later && span_days(e) == 0 { return false }
+    }
+    if !e.repeat.is_empty() && !(e.remote && e.repeat == "repeating") && e.repeat != "daily" && e.repeat != "weekdays" && e.repeat != "weekly" && e.repeat != "monthly" && e.repeat != "yearly" { return false }
+    if !e.until.is_empty() {
+        let .Some(d) = cli_date(e.until) else { return false }
+        if e.repeat.is_empty() || day_no(d) < day_no(e.date) { return false }
+    }
+    if !e.reminder.is_empty() {
+        let n = cli_id(e.reminder)
+        if n > 10080 || (n == 0 && e.reminder != "0") { return false }
+    }
+    true
+}
+
+fn cli_change_fields(e: Event, a: CliArgs) -> Option<Event> {
+    let result = e.clone()
+    if cli_has(a, "--title") { result.title = cli_get(a, "--title") }
+    if cli_has(a, "--date") {
+        let .Some(d) = cli_date(cli_get(a, "--date")) else { return .None }
+        result = on_date(result, d)
+    }
+    if cli_has(a, "--start") { result.time = cli_get(a, "--start"); result.all_day = false }
+    if cli_has(a, "--end") { result.end_time = cli_get(a, "--end") }
+    if cli_has(a, "--end-date") { result.end_date = cli_get(a, "--end-date") }
+    if cli_has(a, "--every") { result.every = cli_get(a, "--every") }
+    if cli_has(a, "--count") { result.count = cli_get(a, "--count") }
+    if cli_has(a, "--days") { result.days = cli_get(a, "--days") }
+    if cli_has(a, "--location") { result.location = cli_get(a, "--location") }
+    if cli_has(a, "--description") { result.notes = cli_get(a, "--description") }
+    if cli_has(a, "--repeat") { result.repeat = cli_get(a, "--repeat") }
+    if cli_has(a, "--until") { result.until = cli_get(a, "--until") }
+    if cli_has(a, "--reminder") { result.reminder = cli_get(a, "--reminder") }
+    if !cli_valid_event(result) { return .None }
+    .Some(result)
+}
+
+fn cli_find(rows: Vec<Event>, id: u64, task: bool) -> Option<Event> {
+    if id == 0 { return .None }
+    for e in rows {
+        if e.local_id == id && e.task == task { return .Some(e.clone()) }
+    }
+    .None
+}
+
+fn cli_scope(e: Event, a: CliArgs) -> Option<std.time.Date> needs { std.sys.Clock } {
+    if !e.repeat.is_empty() && !cli_has(a, "--scope") { return .None }
+    if !cli_has(a, "--occurrence") {
+        if e.repeat.is_empty() || cli_get(a, "--scope") == "all" { return .Some(e.date) }
+        return .None
+    }
+    let .Some(d) = cli_date_from_ms(cli_get(a, "--occurrence")) else { return .None }
+    if !matches_date(e, d) { return .None }
+    let .Some(ms) = cli_local_ms(d, if e.all_day { "00:00" } else { e.time }) else { return .None }
+    let given = try { std.num.parse_i64(cli_get(a, "--occurrence"))? } catch { _ => return .None }
+    if ms != given { return .None }
+    .Some(if cli_get(a, "--scope") == "all" { e.date } else { d })
+}
+
+fn cli_write(rows: Vec<Event>, updated: Vec<Event>, json: bool, value: CliRow) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !commit_local(rows, updated) { return cli_fail(json, "conflict", "Could not save. Reload and try again.", 6) }
+    cli_ok(value, json)
+}
+
+fn cli_events(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let j = a.json
+    if a.words.len() < 2 { return cli_fail(j, "usage", "Choose events list, show, create, update or delete.", 2) }
+    let verb = a.words[1]
+    if verb == "list" {
+        if a.words.len() != 2 || !cli_allowed(a, ["--from", "--to"]) { return cli_fail(j, "usage", "Use events list --from D --to D.", 2) }
+        let .Some(first) = cli_date(cli_get(a, "--from")) else { return cli_fail(j, "usage", "A valid --from date is required.", 2) }
+        let .Some(last) = cli_date(cli_get(a, "--to")) else { return cli_fail(j, "usage", "A valid --to date is required.", 2) }
+        if day_no(last) < day_no(first) || day_no(last) - day_no(first) > 366 { return cli_fail(j, "usage", "Date range must be from 0 to 366 days.", 2) }
+        let list = expand(rows, first, last)
+        order_events(mut list)
+        return cli_ok(cli_event_rows(list), j)
+    }
+    if verb == "show" {
+        if a.words.len() != 3 || !cli_allowed(a, []) { return cli_fail(j, "usage", "Use events show ID.", 2) }
+        if cli_id(a.words[2]) == 0 && !a.words[2].is_empty() {
+            for item in rows { if item.id == a.words[2] && !item.task { return cli_ok(cli_row(item), j) } }
+        }
+        let .Some(e) = cli_find(rows, cli_id(a.words[2]), false) else { return cli_fail(j, "not_found", "Event not found.", 4) }
+        return cli_ok(cli_row(e), j)
+    }
+    if verb == "create" {
+        if a.words.len() != 2 || !cli_allowed(a, ["--title", "--date", "--start", "--end", "--all-day", "--location", "--description", "--end-date", "--count", "--every", "--days", "--repeat", "--until", "--reminder", "--calendar", "--zone"]) {
+            return cli_fail(j, "usage", "Unsupported event create argument. See cli-help.", 2)
+        }
+        let .Some(d) = cli_date(cli_get(a, "--date")) else { return cli_fail(j, "usage", "A valid --date is required.", 2) }
+        let all = cli_has(a, "--all-day")
+        if all && (cli_has(a, "--start") || cli_has(a, "--end")) { return cli_fail(j, "usage", "--all-day cannot be combined with --start or --end.", 2) }
+        if !all && (!cli_has(a, "--start") || !cli_has(a, "--end")) { return cli_fail(j, "usage", "Timed events require --start and --end.", 2) }
+        let cal = cli_get(a, "--calendar")
+        let remote = !cal.is_empty() && cal != "Local" && cal != "local"
+        if remote {
+            let found = false
+            for dest in destinations() { if dest.id == cal { found = true; break } }
+            if !found { return cli_fail(j, "usage", "Choose a writable calendar ID.", 2) }
+        }
+        let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
+        let e = Event { local_id: new_id, date: d, title: cli_get(a, "--title"), time: if all { "00:00" } else { cli_get(a, "--start") },
+            end_time: cli_get(a, "--end"), all_day: all, calendar: "Local",
+            source: rows.len() }
+        let .Some(input) = cli_change_fields(e, a) else { return cli_fail(j, "usage", "Invalid event fields.", 2) }
+        let .Some(changed) = localize_event(input, cli_get(a, "--zone")) else { return cli_fail(j, "usage", "Invalid zone or time. Use --zone for a single timed event.", 2) }
+        if remote { return provider_result(provider_save("create", changed, cal), j) }
+        let result = cli_row(changed)
+        let updated = rows.clone()
+        updated.push(changed)
+        return cli_write(rows, updated, j, result)
+    }
+    if verb == "update" || verb == "delete" {
+        let valid = if verb == "delete" { cli_allowed(a, ["--scope", "--occurrence"]) } else {
+            cli_allowed(a, ["--title", "--date", "--start", "--end", "--location", "--description", "--end-date", "--count", "--every", "--days", "--repeat", "--until", "--reminder", "--scope", "--occurrence"])
+        }
+        if a.words.len() != 3 || !valid { return cli_fail(j, "usage", "Unsupported event argument. See cli-help.", 2) }
+        let id = cli_id(a.words[2])
+        let .Some(e) = cli_find(rows, id, false) else { return cli_fail(j, "not_found", "Event not found.", 4) }
+        if cli_has(a, "--scope") && cli_get(a, "--scope") != "this" && cli_get(a, "--scope") != "following" && cli_get(a, "--scope") != "all" {
+            return cli_fail(j, "usage", "Scope must be this, following or all.", 2)
+        }
+        let .Some(d) = cli_scope(e, a) else { return cli_fail(j, "usage", "Repeating events require --scope all or --scope this --occurrence MS.", 2) }
+        let following = !e.repeat.is_empty() && cli_get(a, "--scope") == "following" && day_no(d) != day_no(e.date)
+        let single = !e.repeat.is_empty() && cli_get(a, "--scope") == "this"
+        let replacement: Option<Event> = .None
+        let result = cli_row(Event { date: d, ..e.clone() })
+        if verb == "update" {
+            let base = if single { Event { repeat: "", every: "", days: "", count: "", until: "", excluded: "", ..on_date(e, d) } } else if following { following_instance(e, d) } else { e.clone() }
+            if base.all_day && cli_has(a, "--end") && !cli_has(a, "--start") {
+                return cli_fail(j, "usage", "An all-day event needs --start when setting --end.", 2)
+            }
+            let .Some(changed) = cli_change_fields(base, a) else { return cli_fail(j, "usage", "Invalid event fields.", 2) }
+            if following {
+                let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
+                let updated = following_rows(rows, e.source, d, .Some(changed.clone()))
+                updated[rows.len()].local_id = new_id
+                changed.local_id = new_id
+                return cli_write(rows, updated, j, cli_row(changed))
+            }
+            if single {
+                let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
+                changed.local_id = 0
+                let updated = apply_edit(rows, e.source, d, true, .Some(changed.clone()))
+                updated[e.source + 1].local_id = new_id
+                changed.local_id = new_id
+                return cli_write(rows, updated, j, cli_row(changed))
+            }
+            let updated = apply_edit(rows, e.source, d, false, .Some(changed.clone()))
+            return cli_write(rows, updated, j, cli_row(changed))
+        }
+        let updated = if following { following_rows(rows, e.source, d, replacement) } else { apply_edit(rows, e.source, d, single, replacement) }
+        return cli_write(rows, updated, j, result)
+    }
+    cli_fail(j, "usage", "Unknown events command.", 2)
+}
+
+fn cli_tasks(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let j = a.json
+    if a.words.len() == 1 {
+        if !cli_allowed(a, ["--all", "--list"]) { return cli_fail(j, "usage", "Use tasks [--all] [--list ID].", 2) }
+        let selected = cli_get(a, "--list")
+        let filtered = Vec.new<Event>()
+        for e in rows {
+            if selected.is_empty() || (e.remote && e.calendar == selected) || (!e.remote && task_list_id(e) == selected) { filtered.push(e.clone()) }
+        }
+        return cli_ok(cli_task_rows(filtered, cli_has(a, "--all")), j)
+    }
+    let verb = a.words[1]
+    if verb == "lists" && a.words.len() == 2 && cli_allowed(a, []) {
+        let lists = Vec.new<CliCalendar>()
+        for item in load_task_lists() { lists.push(CliCalendar { id: item.id.clone(), name: item.name.clone(), supports_events: false }) }
+        for dest in dav_task_destinations() { lists.push(CliCalendar { id: dest.id.clone(), name: dest.summary.clone(), supports_events: false }) }
+        return cli_ok(lists, j)
+    }
+    if verb == "list-create" && a.words.len() == 3 && cli_allowed(a, []) {
+        let .Some(item) = create_task_list(a.words[2]) else { return cli_fail(j, "usage", "List name must be unique and storage must be writable.", 2) }
+        return cli_ok(item, j)
+    }
+    if verb == "list-delete" && a.words.len() == 3 && cli_allowed(a, []) {
+        if !delete_task_list(a.words[2]) { return cli_fail(j, "usage", "Could not delete this local list.", 2) }
+        return cli_ok(true, j)
+    }
+    if verb == "add" {
+        if a.words.len() != 3 || !cli_allowed(a, ["--due", "--at", "--list", "--notes", "--repeat", "--every", "--days", "--count", "--until"]) { return cli_fail(j, "usage", "Use tasks add TITLE [--due D] [--at HH:MM] [--notes N].", 2) }
+        let target = cli_get(a, "--list")
+        let remote = !target.is_empty() && find_task_list(load_task_lists(), target).is_none()
+        if remote {
+            let found = false
+            for dest in dav_task_destinations() { if dest.id == target { found = true; break } }
+            if !found { return cli_fail(j, "usage", "Choose a writable task list ID.", 2) }
+        }
+        let d = if cli_has(a, "--due") {
+            let .Some(date) = cli_date(cli_get(a, "--due")) else { return cli_fail(j, "usage", "Invalid due date.", 2) }
+            date
+        } else { std.time.Date { year: 1970, month: 1, day: 1 } }
+        let at = cli_get(a, "--at")
+        if a.words[2].trim().is_empty() || (!at.is_empty() && (!valid_time(at) || !cli_has(a, "--due"))) { return cli_fail(j, "usage", "Invalid title or time.", 2) }
+        let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
+        let e = Event { local_id: new_id, date: d, title: a.words[2].clone(), time: if at.is_empty() { "00:00" } else { at.clone() },
+            all_day: at.is_empty(), task: true, undated: !cli_has(a, "--due"),
+            task_list: if remote || target == "local" || target == "Local tasks" { "" } else { target.clone() }, notes: cli_get(a, "--notes"), source: rows.len() }
+        let repeating = cli_has(a, "--repeat") || cli_has(a, "--every") || cli_has(a, "--days") || cli_has(a, "--count") || cli_has(a, "--until")
+        if repeating && (remote || e.undated) { return cli_fail(j, "usage", "Repeating tasks need a local list and due date.", 2) }
+        let .Some(item) = cli_change_fields(e, a) else { return cli_fail(j, "usage", "Invalid task recurrence.", 2) }
+        if remote { return provider_result(provider_save("create", item, target), j) }
+        let updated = rows.clone()
+        updated.push(item.clone())
+        if !commit_local(rows, updated) { return cli_fail(j, "conflict", "Could not save. Reload and try again.", 6) }
+        return cli_ok(cli_task(item), j)
+    }
+    if verb == "done" || verb == "reopen" || verb == "edit" {
+        let valid = if verb == "edit" { cli_allowed(a, ["--title", "--due", "--at", "--notes", "--list"]) } else { cli_allowed(a, []) }
+        if a.words.len() != 3 || !valid { return cli_fail(j, "usage", "Use tasks done|reopen ID or tasks edit ID [--title T] [--due D] [--at HH:MM] [--notes N].", 2) }
+        let id = cli_id(a.words[2])
+        let .Some(e) = cli_find(rows, id, true) else { return cli_fail(j, "not_found", "Task not found.", 4) }
+        if !e.repeat.is_empty() && verb == "edit" { return cli_fail(j, "usage", "Use the GUI occurrence picker to change a repeating task.", 2) }
+        let changed = e.clone()
+        if verb == "done" { changed.done = true }
+        if verb == "reopen" { changed.done = false }
+        if cli_has(a, "--title") { changed.title = cli_get(a, "--title") }
+        if cli_has(a, "--notes") { changed.notes = cli_get(a, "--notes") }
+        if cli_has(a, "--due") {
+            let due = cli_get(a, "--due")
+            if due == "none" {
+                changed.date = std.time.Date { year: 1970, month: 1, day: 1 }
+                changed.undated = true
+                changed.all_day = true
+                changed.time = "00:00"
+            } else {
+                let .Some(d) = cli_date(due) else { return cli_fail(j, "usage", "Invalid due date.", 2) }
+                changed.date = d
+                changed.undated = false
+            }
+        }
+        if cli_has(a, "--list") {
+            let .Some(item) = find_task_list(load_task_lists(), cli_get(a, "--list")) else { return cli_fail(j, "usage", "Choose a local task list ID.", 2) }
+            changed.task_list = if item.id == "local" { "" } else { item.id.clone() }
+        }
+        if cli_has(a, "--at") {
+            let at = cli_get(a, "--at")
+            if changed.undated || !valid_time(at) { return cli_fail(j, "usage", "Invalid time.", 2) }
+            changed.time = at
+            changed.all_day = false
+        }
+        if changed.title.trim().is_empty() { return cli_fail(j, "usage", "Title is required.", 2) }
+        let updated = if verb == "done" { complete_local_task(rows, e) }
+            else { apply_edit(rows, e.source, e.date, false, .Some(changed.clone())) }
+        if !commit_local(rows, updated) { return cli_fail(j, "conflict", "Could not save. Reload and try again.", 6) }
+        return cli_ok(cli_task(changed), j)
+    }
+    cli_fail(j, "usage", "Unknown tasks command.", 2)
+}
+
+@derive(std.Json)
+struct CliSearch { events: Vec<CliRow>, tasks: Vec<CliTask>, field: str, term: str }
+
+@derive(std.Json)
+struct CliDoctor { application: str, storage: str, local: bool }
+
+fn local_command(args: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "cli-help") {
+        output(cli_help())
+        return 0
+    }
+    let json = false
+    for arg in args { if arg == "--json" { json = true } }
+    let .Some(a) = cli_parse(args) else { return cli_fail(json, "usage", "Invalid or duplicate flag.", 2) }
+    if a.words.is_empty() { return cli_fail(a.json, "usage", "A command is required.", 2) }
+    let command = a.words[0]
+    if command == "doctor" {
+        if a.words.len() != 1 || !cli_allowed(a, []) { return cli_fail(a.json, "usage", "Use doctor [--json].", 2) }
+        return cli_ok(CliDoctor { application: "BloodCal", storage: dir.clone(), local: true }, a.json)
+    }
+    if command == "calendars" {
+        if a.words.len() != 1 || !cli_allowed(a, []) { return cli_fail(a.json, "usage", "Use calendars [--json].", 2) }
+        let calendars = Vec.new<CliCalendar>()
+        calendars.push(CliCalendar { id: "local", name: "Local", supports_events: true })
+        calendars.push(CliCalendar { id: "tasks", name: "Local tasks", supports_events: false })
+        for dest in destinations() { calendars.push(CliCalendar { id: dest.id.clone(), name: dest.summary.clone(), supports_events: true }) }
+        return cli_ok(calendars, a.json)
+    }
+    let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return cli_fail(a.json, "storage", "Could not read event storage.", 4) }
+    if (command == "events" || command == "tasks") && a.words.len() >= 3 && a.words[1] != "show" && a.words[1] != "add" &&
+        (a.words[2].starts_with("google:") || a.words[2].starts_with("dav:")) { return remote_command(a) }
+    let reading = command == "search" || command == "agenda" || (command == "tasks" && a.words.len() == 1) ||
+        (command == "events" && a.words.len() >= 2 && (a.words[1] == "list" || a.words[1] == "show"))
+    if reading {
+        for e in subscribed_events(dir) { rows.push(e.clone()) }
+        if read_prefs().connected {
+            for e in provider_rows() { rows.push(e.clone()) }
+        }
+    }
+    if command == "events" { return cli_events(a, rows) }
+    if command == "tasks" { return cli_tasks(a, rows) }
+    if command == "agenda" {
+        if a.words.len() != 1 || !cli_allowed(a, ["--days"]) { return cli_fail(a.json, "usage", "Use agenda [--days N].", 2) }
+        let n = if cli_has(a, "--days") { cli_id(cli_get(a, "--days")) } else { 7 }
+        if n == 0 || n > 366 { return cli_fail(a.json, "usage", "Days must be from 1 to 366.", 2) }
+        let today = bloodcal.calendar.today()
+        let list = expand(rows, today, std.time.add_days(today, n.to_i64() - 1))
+        order_events(mut list)
+        return cli_ok(cli_event_rows(list), a.json)
+    }
+    if command == "search" {
+        if a.words.len() < 2 || !cli_allowed(a, []) { return cli_fail(a.json, "usage", "Use search QUERY.", 2) }
+        let terms = Vec.new<str>()
+        for i in 1..a.words.len() { terms.push(a.words[i].clone()) }
+        let query = std.text.join(terms, " ")
+        let field = if query.starts_with("location:") { "location" } else { "title" }
+        let term = if field == "location" { query[9..query.len()].trim() } else if query.starts_with("title:") { query[6..query.len()].trim() } else { query.clone() }
+        if term.is_empty() { return cli_fail(a.json, "usage", "Search term is required.", 2) }
+        let events = Vec.new<CliRow>()
+        let tasks = Vec.new<CliTask>()
+        for e in rows {
+            let value = if field == "location" { e.location } else { e.title }
+            if cli_lower(value).contains(cli_lower(term)) {
+                if e.task {
+                    if field == "title" && !e.done { tasks.push(cli_task(e)) }
+                } else { events.push(cli_row(e)) }
+            }
+        }
+        return cli_ok(CliSearch { events: events, tasks: tasks, field: field, term: term }, a.json)
+    }
+    cli_fail(a.json, "usage", "Unknown command. Use cli-help.", 2)
+}

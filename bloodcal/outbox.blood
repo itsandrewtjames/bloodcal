@@ -1,0 +1,142 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct PendingWrite {
+    id: str, action: str, item: StoredEvent, destination: str = "",
+    meet: bool = false, status: str = "Queued"
+}
+
+@derive(std.Json)
+struct Outbox { writes: Vec<PendingWrite> = [] }
+
+fn outbox_read(dir: str) -> Option<Outbox> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "outbox.json")
+    try {
+        if !std.sys.Fs.exists(path)? { return .Some(Outbox {}) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16777216)?
+        .Some(std.json.decode<Outbox>(bytes.to_str()?)?)
+    } catch { _ => .None }
+}
+
+fn outbox_save(dir: str, box: Outbox) -> bool needs { std.sys.Fs } {
+    let data = std.bytes.of_str(std.json.encode(box))
+    if data.len() > 16777216 { return false }
+    try { std.sys.Fs.write_atomic(std.path.join(dir, "outbox.json"), data)?; true } catch { _ => false }
+}
+
+fn outbox_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !ensure_data_dir(dir) { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "outbox.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return .None }
+    let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !locked { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+fn enqueue(action: str, e: Event, dest: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if e.notify_guests { return false }
+    if action == "create" {
+        if dest.is_empty() { return false }
+    } else if action == "update" {
+        if !e.remote || !e.can_edit { return false }
+    } else if !e.can_reply || (action != "yes" && action != "no" && action != "maybe") { return false }
+    let .Some(dir) = data_dir() else { return false }
+    let .Some(fd) = outbox_lock(dir) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(box) = outbox_read(dir) else { return false }
+    let row = stored_rows([e.clone()])[0].clone()
+    let id = "${std.time.wall_ns()}"
+    for pending in box.writes {
+        if pending.id == id || (!row.id.is_empty() && pending.item.id == row.id) { return false }
+        if pending.destination == dest && std.json.encode(pending.item) == std.json.encode(row) { return false }
+    }
+    box.writes.push(PendingWrite { id, action: action.clone(), item: row, destination: dest.clone(), meet: e.make_meet })
+    outbox_save(dir, box)
+}
+
+fn forget_write(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    let .Some(fd) = outbox_lock(dir) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(box) = outbox_read(dir) else { return false }
+    let kept = Outbox {}
+    for w in box.writes { if w.id != id { kept.writes.push(w.clone()) } }
+    kept.writes.len() < box.writes.len() && outbox_save(dir, kept)
+}
+
+fn send_write(w: PendingWrite) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let row = w.item.clone()
+    if row.all_day && row.time.is_empty() { row.time = "00:00" }
+    let .Some(item) = event_from_storage(row) else { return false }
+    item.make_meet = w.meet
+    if w.action == "create" { return provider_save("create", item, w.destination) }
+    let .Some(current) = remote_row(item.id) else { return false }
+    if w.action == "update" && current.can_edit {
+        item.remote = true
+        item.can_edit = true
+        return provider_save("update", item, "")
+    }
+    if current.can_reply && (w.action == "yes" || w.action == "no" || w.action == "maybe") {
+        return google_write(w.action, current)
+    }
+    false
+}
+
+// Mark a write before contacting the server. An interrupted request needs
+// review because creating it again could duplicate an event or send an RSVP twice.
+fn drain_outbox(dir: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let .Some(initial) = outbox_read(dir) else { return false }
+    let ok = true
+    for w in initial.writes {
+        if w.status != "Queued" { ok = false; continue }
+        let .Some(fd) = outbox_lock(dir) else { return false }
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(box) = outbox_read(dir) else { return false }
+        let found = false
+        for i in 0..box.writes.len() {
+            if box.writes[i].id == w.id && box.writes[i].status == "Queued" {
+                box.writes[i].status = "Check server before resubmitting"
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        if !outbox_save(dir, box) { return false }
+        if !send_write(w) { ok = false; continue }
+        let kept = Outbox {}
+        for pending in box.writes { if pending.id != w.id { kept.writes.push(pending.clone()) } }
+        if !outbox_save(dir, kept) { return false }
+    }
+    ok
+}
+
+fn draw_outbox(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Pending changes", heading)
+    v.text_box("hint", "Queued changes are sent on sync. Check unconfirmed items on the server before submitting again.", .Fill, .Hug, body)
+    v.scroll("queue", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        for w in s.outbox.writes {
+            v.text_box("write-${w.id}", "${w.status} · ${w.action} · ${w.item.title} · ${w.item.date} ${w.item.time}", .Fill, .Hug, body)
+            v.button_box("forget-${w.id}", "Remove from queue", .Hug, .Hug, button, .ForgetWrite(w.id.clone()))
+        }
+        if s.outbox.writes.is_empty() { v.text("empty", "No pending changes.", body) }
+    }
+    v.button_box("sync", "Sync now", .Hug, .Hug, button, .SyncCalendars)
+    v.button_box("done", "Done", .Hug, .Hug, button, .Cancel)
+}
+
+fn outbox_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let .Some(dir) = data_dir() else { return 4 }
+    if args.len() == 1 {
+        let .Some(box) = outbox_read(dir) else { return 4 }
+        output("${std.json.encode(box)}\n")
+        return 0
+    }
+    if args.len() == 3 && args[1] == "remove" {
+        return if forget_write(dir, args[2]) { 0 } else { 4 }
+    }
+    if args.len() == 4 && args[1] == "respond" {
+        if args[3] != "yes" && args[3] != "no" && args[3] != "maybe" { return 2 }
+        let .Some(item) = remote_row(args[2]) else { return 6 }
+        return if enqueue(args[3], item, "") { 0 } else { 6 }
+    }
+    std.sys.Stdio.eprintln("Usage: bloodcal outbox [remove ID | respond SOURCE_ID yes|no|maybe]")
+    2
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=BloodCal remind
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bloodcal remind
+UMask=0077

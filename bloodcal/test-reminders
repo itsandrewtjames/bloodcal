@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp" PATH="$tmp:$PATH" TZ=UTC
+cat > "$tmp/notify-send" <<'STUB'
+#!/bin/sh
+echo "$@" >> "$XDG_DATA_HOME/calls"
+test -f "$XDG_DATA_HOME/working"
+STUB
+chmod +x "$tmp/notify-send"
+read -r day hour < <(date -u -d '2 minutes ago' '+%F %H:%M')
+./run-linux events create --title Retry --date "$day" --start "$hour" --end-date "$(date -u -d "8 minutes" +%F)" --end "$(date -u -d "8 minutes" +%H:%M)" --reminder 0 >/dev/null
+./run-linux remind
+touch "$tmp/working"
+./run-linux remind &
+first=$!
+./run-linux remind
+wait "$first"
+./run-linux remind
+[[ $(grep -c Retry "$tmp/calls") == 2 ]]
+echo 'Reminder catch-up, failed delivery retry and duplicate suppression passed.'
+./run-linux snooze local:1 15
+./run-linux remind
+[[ $(grep -c Retry "$tmp/calls") == 2 ]]
+python3 - "$tmp/bloodcal/reminders.json" <<'PY'
+import json, pathlib, sys, time
+path = pathlib.Path(sys.argv[1])
+log = json.loads(path.read_text())
+receipt, = log["receipts"]
+assert 14 <= receipt["again"] - int(time.time()/60) <= 15, receipt
+receipt["again"] = int(time.time()/60)
+path.write_text(json.dumps(log))
+PY
+./run-linux remind
+./run-linux remind
+[[ $(grep -c Retry "$tmp/calls") == 3 ]]
+echo 'Persistent snooze and single redelivery passed.'

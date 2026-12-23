@@ -1,0 +1,50 @@
+namespace bloodtray
+
+extern service Desktop {
+    fn init(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn icon(id: std.ffi.CStr, name: std.ffi.CStr, category: i32) -> u64 = "app_indicator_new"
+    fn status(icon: u64, state: i32) = "app_indicator_set_status"
+    fn menu() -> u64 = "gtk_menu_new"
+    fn item(label: std.ffi.CStr) -> u64 = "gtk_menu_item_new_with_label"
+    fn append(menu: u64, item: u64) = "gtk_menu_shell_append"
+    fn bind(item: u64, action: u64) = "tray_bind"
+    fn show(menu: u64) = "gtk_widget_show_all"
+    fn attach(icon: u64, menu: u64) = "app_indicator_set_menu"
+    fn run() = "gtk_main"
+    fn quit() = "gtk_main_quit"
+    fn spawn(cmd: std.ffi.CStr, err: u64) -> i32 = "g_spawn_command_line_async"
+}
+
+@c_fn("tray_action")
+pub fn action(item: u64, code: u64) needs { Desktop } {
+    if code == 0 { let _ = Desktop.spawn(c"bloodcal", 0) }
+    else if code == 1 { let _ = Desktop.spawn(c"bloodcal --quick-add", 0) }
+    else if code == 2 { let _ = Desktop.spawn(c"bloodcal sync", 0) }
+    else if code == 3 { Desktop.quit() }
+}
+
+fn add(menu: u64, label: std.ffi.CStr, code: u64) needs { Desktop } {
+    let entry = Desktop.item(label)
+    Desktop.bind(entry, code)
+    Desktop.append(menu, entry)
+}
+
+pub fn main() -> u8 {
+    provide { Desktop } {
+        // Keep the C callback reachable from the Blood entry point.
+        action(0, 4)
+        if Desktop.init(0, 0) == 0 { return 1 }
+        let icon = Desktop.icon(c"bloodcal", c"bloodcal", 0)
+        if icon == 0 { return 1 }
+        let menu = Desktop.menu()
+        add(menu, c"Open BloodCal", 0)
+        add(menu, c"Quick create", 1)
+        add(menu, c"Sync now", 2)
+        add(menu, c"Quit tray", 3)
+        Desktop.show(menu)
+        Desktop.attach(icon, menu)
+        Desktop.status(icon, 1)
+        Desktop.run()
+        0u8
+    }
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+umask 077
+export BLOODCAL_LAUNCHER="$here/run-linux"
+if [[ ${1:-} == --sync-child ]]; then
+    exec "$here/bloodcal" "$@" </dev/null >/dev/null 2>&1
+fi
+if [[ ${1:-} == skill ]]; then
+    [[ $# == 2 && $2 == install ]] || { echo 'Usage: bloodcal skill install' >&2; exit 2; }
+    target="${CODEX_HOME:-$HOME/.codex}/skills"
+    mkdir -p "$target"
+    source_dir="$here/skills/bloodcal"
+    [[ -r $source_dir/SKILL.md ]] || exit 1
+    if [[ $(readlink "$target/bloodcal" || true) != "$source_dir" ]]; then
+        ln -sT "$source_dir" "$target/bloodcal"
+    fi
+    printf 'BloodCal skill available at %s/bloodcal\n' "$target"
+    exit 0
+fi
+if [[ ${1:-} == tray ]]; then
+    export PATH="$here:$PATH"
+    exec "$here/bloodcal-tray"
+fi
+case ${BLOODCAL_RENDERER:-auto} in
+    auto) ;;
+    software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
+    *) echo 'BLOODCAL_RENDERER must be auto or software' >&2; exit 2 ;;
+esac
+exec "$here/bloodcal" "$@"

@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(dirname "$(readlink -f "$0")")
+if [[ ${1:-} != --session ]]; then
+    for tool in sway swaymsg grim wtype dbus-run-session timeout magick tesseract; do
+        command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+    done
+    /usr/bin/python3 -c 'import dbus, gi' || exit 1
+    [[ -x $root/bloodcal && -x $root/bloodcal-tray ]] || { echo 'Build bloodcal and bloodcal-tray first.' >&2; exit 1; }
+    tmp=$(mktemp -d)
+    trap '/usr/bin/python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$tmp"' EXIT
+    mkdir -p "$tmp/runtime" "$tmp/home" "$tmp/data" "$tmp/config" "$tmp/bin"
+    chmod 700 "$tmp/runtime"
+    export BLOODCAL_TEST_TMP="$tmp" BLOODCAL_TEST_ROOT="$root"
+    export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
+    export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus"
+    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+    timeout 90s dbus-run-session -- "$root/test-desktop" --session
+    exit
+fi
+tmp=$BLOODCAL_TEST_TMP
+root=$BLOODCAL_TEST_ROOT
+export WAYLAND_DISPLAY=wayland-1 OMP_THREAD_LIMIT=1
+export NO_AT_BRIDGE=1 GIO_USE_VFS=local
+export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
+if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+export PATH="$tmp/bin:$PATH"
+for name in omacal bloodcal-engine; do
+    printf '#!/bin/sh\nprintf "unexpected service: %%s\\n" "$0" >> "$BLOODCAL_TEST_TMP/services.log"\nexit 1\n' > "$tmp/bin/$name"
+    chmod +x "$tmp/bin/$name"
+done
+cat > "$tmp/bin/bloodcal" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$BLOODCAL_TEST_TMP/tray.log"
+if [ "${1:-}" = sync ]; then exit 1; fi
+exec "$BLOODCAL_TEST_ROOT/bloodcal" "$@"
+SH
+chmod +x "$tmp/bin/bloodcal"
+cat > "$tmp/sway.conf" <<'CONF'
+output * mode 1280x800
+seat * hide_cursor 1000
+CONF
+cat > "$tmp/watcher.py" <<'PY'
+import dbus, dbus.service, dbus.mainloop.glib, os, sys
+from gi.repository import GLib
+
+dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+tmp = os.environ["BLOODCAL_TEST_TMP"]
+if sys.argv[1] == "watch":
+    name = dbus.service.BusName("org.kde.StatusNotifierWatcher", bus)
+    class Watcher(dbus.service.Object):
+        @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="", sender_keyword="sender")
+        def RegisterStatusNotifierItem(self, item, sender=None):
+            service, path = (sender, str(item)) if str(item).startswith("/") else (str(item), "/StatusNotifierItem")
+            with open(tmp + "/tray-item", "w") as f: f.write(str(service) + "\n" + path)
+        @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="")
+        def RegisterStatusNotifierHost(self, host): pass
+        @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+        def GetAll(self, interface):
+            return {"IsStatusNotifierHostRegistered": dbus.Boolean(True),
+                    "ProtocolVersion": dbus.Int32(0), "RegisteredStatusNotifierItems": dbus.Array([], signature="s")}
+    watcher = Watcher(bus, "/StatusNotifierWatcher")
+    open(tmp + "/watcher-ready", "w").close()
+    GLib.MainLoop().run()
+else:
+    item, item_path = open(tmp + "/tray-item").read().splitlines()
+    obj = bus.get_object(item, item_path)
+    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+    menu_path = str(props.Get("org.kde.StatusNotifierItem", "Menu"))
+    menu = dbus.Interface(bus.get_object(item, menu_path), "com.canonical.dbusmenu")
+    layout = menu.GetLayout(0, -1, ["label"])[1]
+    def find(node, label):
+        ident, properties, children = node
+        if str(properties.get("label", "")).replace("_", "") == label: return int(ident)
+        for child in children:
+            result = find(child, label)
+            if result is not None: return result
+        return None
+    ident = find(layout, sys.argv[1])
+    if ident is None: raise SystemExit("Tray menu item not found: " + sys.argv[1])
+    menu.Event(dbus.Int32(ident), "clicked", dbus.String(""), dbus.UInt32(0))
+PY
+pids=()
+cleanup() { for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done; wait || true; }
+trap cleanup EXIT
+sway -c "$tmp/sway.conf" >"$tmp/sway.log" 2>&1 &
+pids+=("$!")
+for _ in {1..50}; do [[ -S $tmp/runtime/wayland-1 ]] && break; sleep .1; done
+[[ -S $tmp/runtime/wayland-1 ]] || { cat "$tmp/sway.log" >&2; exit 1; }
+export SWAYSOCK=$(find "$tmp/runtime" -name 'sway-ipc*' -print -quit)
+/usr/bin/python3 "$tmp/watcher.py" watch >"$tmp/watcher.log" 2>&1 &
+pids+=("$!")
+for _ in {1..30}; do [[ -e $tmp/watcher-ready ]] && break; sleep .1; done
+[[ -e $tmp/watcher-ready ]] || { cat "$tmp/watcher.log" >&2; exit 1; }
+mkdir -p "$XDG_DATA_HOME/bloodcal"
+printf '%s\n' '{"week_start":6,"second_zone":"Europe/London","hour_height":60}' > "$XDG_DATA_HOME/bloodcal/preferences.json"
+"$root/run-linux" tasks list-create Research >/dev/null
+"$root/run-linux" >"$tmp/app.log" 2>&1 &
+app=$!
+pids+=("$app")
+wait_text() {
+    local expected=$1
+    for _ in {1..8}; do
+        grim "$tmp/screen.png"
+        magick "$tmp/screen.png" -resize 150% "$tmp/ocr.png"
+        tesseract "$tmp/ocr.png" stdout 2>/dev/null >"$tmp/text"
+        if grep -Fiq "$expected" "$tmp/text"; then return 0; fi
+        magick "$tmp/screen.png" -resize 180% -colorspace Gray -threshold 45% -negate "$tmp/ocr.png"
+        tesseract "$tmp/ocr.png" stdout --psm 11 2>/dev/null >"$tmp/sparse"
+        if grep -Fiq "$expected" "$tmp/sparse"; then return 0; fi
+        sleep .15
+    done
+    echo "Missing UI text: $expected" >&2
+    cat "$tmp/text" "$tmp/sparse" "$tmp/app.log" >&2
+    return 1
+}
+key() { wtype -s 150 -k "$1" -s 100; sleep .3; }
+heading_hash() {
+    grim "$tmp/heading.png"
+    magick "$tmp/heading.png" -crop 360x45+0+35 +repage gray:- | sha256sum | cut -d' ' -f1
+}
+wait_text 'Nothing scheduled'
+swaymsg -t get_tree -r | /usr/bin/python3 -c '
+import json, sys
+def walk(node):
+    yield node
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from walk(child)
+assert any(n.get("app_id") == "bloodcal" and n.get("pid") == int(sys.argv[1]) for n in walk(json.load(sys.stdin))), "BloodCal window missing"
+' "$app"
+key 1
+wait_text 'London'
+wtype -s 200 -M ctrl -s 80 -k equal -m ctrl -s 500
+python3 - "$XDG_DATA_HOME/bloodcal/preferences.json" <<'PY'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+assert settings["hour_height"] == 72 and settings["week_start"] == 6, settings
+PY
+key 3
+key x
+wait_text 'Research'
+key Escape
+key comma
+wait_text 'Preferences'
+key Escape
+key slash
+wait_text 'Search all calendars'
+wtype 'smoke'
+key Escape
+key n
+wait_text 'New event'
+wtype -s 250 -d 25 'Smoke test event' -s 150
+sleep .2
+wtype -s 150 -M ctrl -s 80 -k Return -m ctrl -s 150
+sleep .4
+wait_text 'Smoke test event'
+grep -Fq 'Smoke test event' "$tmp/data/bloodcal/events.json"
+original=$(heading_hash)
+key l
+next=$(heading_hash)
+[[ $next != "$original" ]] || { echo 'Next period did not change the heading' >&2; exit 1; }
+key h
+previous=$(heading_hash)
+[[ $previous == "$original" ]] || { echo 'Previous period did not restore the heading' >&2; exit 1; }
+key slash
+wait_text 'Search all calendars'
+wtype -s 150 'Smoke test event' -s 150
+wait_text 'Smoke test event'
+key Escape
+key g
+wait_text 'Calendar connections'
+cat > "$tmp/bin/curl" <<'FEED'
+#!/bin/sh
+if [ -e "$BLOODCAL_TEST_TMP/delay" ]; then
+    touch "$BLOODCAL_TEST_TMP/running"
+    sleep 4
+    touch "$BLOODCAL_TEST_TMP/finished"
+fi
+printf 'BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:demo\nSUMMARY:Feed\nDTSTART;VALUE=DATE:20261223\nEND:VEVENT\nEND:VCALENDAR\n'
+FEED
+chmod +x "$tmp/bin/curl"
+"$root/run-linux" subscribe Demo https://example.invalid/demo.ics
+touch "$tmp/delay"
+key Return
+for _ in {1..25}; do [[ -e $tmp/running ]] && break; sleep .1; done
+[[ -e $tmp/running ]]
+key Escape
+key r
+wait_text 'Recent reminders'
+[[ ! -e $tmp/finished ]]
+key Escape
+for _ in {1..60}; do [[ -e $tmp/finished ]] && break; sleep .1; done
+[[ -e $tmp/finished ]]
+wait_text 'Calendars refreshed'
+key g
+key c
+key Escape
+key g
+wait_text 'Showing connected calendars'
+wait_text 'Visible calendars'
+wait_text 'Pending changes'
+key Escape
+"$root/bloodcal-tray" >"$tmp/tray-process.log" 2>&1 &
+tray=$!
+pids+=("$tray")
+for _ in {1..40}; do [[ -s $tmp/tray-item ]] && break; sleep .1; done
+[[ -s $tmp/tray-item ]] || { cat "$tmp/tray-process.log" "$tmp/watcher.log" >&2; echo 'Tray registration failed' >&2; exit 1; }
+/usr/bin/python3 "$tmp/watcher.py" 'Quick create'
+wait_text 'Quick create'
+grep -Fxq -- '--quick-add' "$tmp/tray.log"
+/usr/bin/python3 "$tmp/watcher.py" 'Sync now'
+for _ in {1..20}; do grep -Fxq sync "$tmp/tray.log" && break; sleep .1; done
+grep -Fxq sync "$tmp/tray.log"
+/usr/bin/python3 "$tmp/watcher.py" 'Quit tray'
+for _ in {1..20}; do kill -0 "$tray" 2>/dev/null || break; sleep .1; done
+if kill -0 "$tray" 2>/dev/null; then echo 'Tray did not quit' >&2; exit 1; fi
+[[ ! -e $tmp/services.log ]] || { cat "$tmp/services.log" >&2; exit 1; }
+echo 'Desktop smoke passed: second zone, zoom, lists, preferences, search, create, navigation, delayed sync, connections and tray.'

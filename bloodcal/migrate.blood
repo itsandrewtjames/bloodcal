@@ -1,0 +1,156 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct MigrateRow {
+    kind: str, list_key: str, list_name: str, uid: str, title: str, notes: str, location: str,
+    start_ms: i64, end_ms: i64, zone: str, end_zone: str, all_day: i64, status: str,
+    rule: str, extra: str
+}
+
+fn migrate_query(path: str) -> Option<Vec<MigrateRow>> needs { std.sys.Process } {
+    if !path.starts_with("/") || path.contains("\u{0000}") { return .None }
+    let sql = "SELECT 'list' AS kind, hex(c.google_id) AS list_key, c.summary AS list_name, '' AS uid, '' AS title, '' AS notes, '' AS location, 0 AS start_ms, 0 AS end_ms, '' AS zone, '' AS end_zone, 0 AS all_day, '' AS status, '' AS rule, '' AS extra FROM calendars c JOIN accounts a ON a.id=c.account_id WHERE a.provider='local' AND a.google_sub='local:device' AND c.supports_tasks=1 UNION ALL SELECT 'event',hex(c.google_id),c.summary,hex(e.google_id),coalesce(e.summary,''),coalesce(e.description,''),coalesce(e.location,''),e.start_utc,e.end_utc,e.start_tz,e.end_tz,e.is_all_day,e.status,coalesce(e.recurrence,''),CASE WHEN e.recurring_event_id IS NOT NULL OR coalesce(e.conference_uri,'')<>'' OR coalesce(e.attendees_json,'') NOT IN ('','[]') OR coalesce(e.reminders_json,'') NOT IN ('','{}') THEN 'unsupported' ELSE '' END FROM events e JOIN calendars c ON c.id=e.calendar_id JOIN accounts a ON a.id=c.account_id WHERE a.provider='local' AND a.google_sub='local:device' UNION ALL SELECT 'task',hex(c.google_id),c.summary,hex(t.uid),coalesce(t.summary,''),coalesce(t.description,''),'',coalesce(t.due_utc,0),0,CASE WHEN t.due_utc IS NULL THEN '' ELSE coalesce(t.due_tz,'UTC') END,'',t.due_all_day,t.status,coalesce(t.raw_ics,''),CASE WHEN t.priority<>0 THEN 'unsupported' ELSE '' END FROM tasks t JOIN calendars c ON c.id=t.calendar_id JOIN accounts a ON a.id=c.account_id WHERE a.provider='local' AND a.google_sub='local:device' LIMIT 100001"
+    let cmd = std.sys.command("sqlite3")
+    for arg in ["-readonly", "-json", path.clone(), sql] { std.sys.arg(mut cmd, arg.clone()) }
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.len() > 67108864 { return .None }
+    if out.stdout.trim().is_empty() { return .Some([]) }
+    let rows = try { std.json.decode<Vec<MigrateRow>>(out.stdout.trim())? } catch { _ => return .None }
+    if rows.len() > 100000 { return .None }
+    .Some(rows)
+}
+
+fn migrate_stamp(ms: i64, zone: str, all_day: bool) -> Option<IcsStamp> needs { std.sys.Fs, std.sys.Clock } {
+    if ms < -9223372036854 || ms > 9223372036854 || ms % 1000 != 0 { return .None }
+    let stamp = std.time.Timestamp { ns: ms * 1000000 }
+    let raw = if all_day {
+        let .Some(wall) = dav_zone_wall(stamp, zone) else { return .None }
+        wall
+    } else {
+        let local = try { std.time.local(stamp)? } catch { _ => return .None }
+        std.time.format_civil(local, "%Y%m%dT%H%M%S")
+    }
+    if raw.len() != 15 || raw[13..15] != "00" { return .None }
+    let .Some(date) = ics_date(raw[0..8]) else { return .None }
+    let time = if all_day { "00:00" } else { "${raw[9..11]}:${raw[11..13]}" }
+    if !valid_time(time) { return .None }
+    .Some(IcsStamp { date, time, all_day })
+}
+
+fn migrate_event(row: MigrateRow) -> Option<Event> needs { std.sys.Fs, std.sys.Clock } {
+    if row.uid.is_empty() || row.title.trim().is_empty() || !row.extra.is_empty() { return .None }
+    let task = row.kind == "task"
+    if task && row.status != "needs-action" && row.status != "completed" { return .None }
+    if !task && row.status != "confirmed" { return .None }
+    let undated = task && row.start_ms == 0 && row.zone.is_empty()
+    let start = if undated { IcsStamp { date: std.time.Date { year: 1970, month: 1, day: 1 }, time: "00:00", all_day: true } } else {
+        let .Some(stamp) = migrate_stamp(row.start_ms, row.zone, row.all_day != 0) else { return .None }
+        stamp
+    }
+    let e = Event { date: start.date, time: start.time.clone(), all_day: start.all_day, task, undated,
+        title: row.title.clone(), notes: row.notes.clone(), location: row.location.clone(),
+        done: task && row.status == "completed", id: "import-omacal:${row.kind}:${row.list_key}:${row.uid}" }
+    if !task {
+        let .Some(end) = migrate_stamp(row.end_ms, row.end_zone, row.all_day != 0) else { return .None }
+        if row.end_ms <= row.start_ms { return .None }
+        if start.all_day {
+            if day_no(end.date) <= day_no(start.date) { return .None }
+            let last = std.time.add_days(end.date, -1)
+            if day_no(last) > day_no(start.date) { e.end_date = std.time.format_date(last) }
+        } else {
+            e.end_time = end.time.clone()
+            if day_no(end.date) != day_no(start.date) { e.end_date = std.time.format_date(end.date) }
+            else if end.time <= start.time { return .None }
+        }
+    }
+    if !row.rule.is_empty() {
+        let raw_rule = if task {
+            if row.rule.contains("BEGIN:VALARM") { return .None }
+            let .Some(fields) = dav_fields(row.rule) else { return .None }
+            if !fields.task || fields.complex { return .None }
+            fields.rule.clone()
+        } else { row.rule.clone() }
+        if raw_rule.is_empty() { return .Some(e) }
+        if !start.all_day { return .None }
+        let value = if raw_rule.starts_with("RRULE:") { raw_rule[6..raw_rule.len()].clone() } else { raw_rule.clone() }
+        let .Some(rule) = ics_rule(value, start) else { return .None }
+        e.repeat = rule.repeat
+        e.every = rule.every
+        e.days = rule.days
+        e.count = rule.count
+        e.until = rule.until
+    }
+    .Some(e)
+}
+
+struct MigrateList { key: str, id: str }
+
+fn migrate_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if args.len() != 3 || args[1] != "omacal" || !args[2].starts_with("/") {
+        std.sys.Stdio.eprintln("Usage: migrate omacal /absolute/path/to/database.sqlite")
+        return 2
+    }
+    let .Some(rows) = migrate_query(args[2]) else {
+        std.sys.Stdio.eprintln("Could not read the local OmaCal database. Check the path and schema.")
+        return 4
+    }
+    if !ensure_data_dir(dir) { return 4 }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "events.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return 4 }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { _ => return 6 }
+    let path = std.path.join(dir, "events.json")
+    let .Some(stored) = read_stored(path) else { return 4 }
+    let mapping = Vec.new<MigrateList>()
+    let list_next = if stored.next_list_id == 0 { 1u64 } else { stored.next_list_id }
+    for row in rows {
+        if row.kind != "list" { continue }
+        let name = row.list_name.trim()
+        if name.is_empty() { std.sys.Stdio.eprintln("A local list has no name."); return 2 }
+        let id = if std.text.ascii_lower_str(name) == "local tasks" { "local" } else { "" }
+        if id.is_empty() {
+            for item in stored.task_lists {
+                if std.text.ascii_lower_str(item.name) == std.text.ascii_lower_str(name) { id = item.id.clone(); break }
+            }
+            if id.is_empty() {
+                if list_next >= LOCAL_ID_LIMIT { return 4 }
+                id = "local-list-${list_next}"
+                list_next += 1
+                stored.task_lists.push(TaskList { id: id.clone(), name: name.clone() })
+            }
+        }
+        mapping.push(MigrateList { key: row.list_key.clone(), id })
+    }
+    let known = Set.new<str>()
+    for item in stored.events { if !item.id.is_empty() { known.insert(item.id.clone()) } }
+    let imported = 0u64
+    for row in rows {
+        if row.kind == "list" { continue }
+        let key = "import-omacal:${row.kind}:${row.list_key}:${row.uid}"
+        if known.contains(key) { continue }
+        let .Some(event) = migrate_event(row) else {
+            std.sys.Stdio.eprintln("Unsupported local OmaCal row. Nothing was imported.")
+            return 2
+        }
+        if event.task {
+            let found = false
+            for item in mapping {
+                if item.key == row.list_key {
+                    if item.id != "local" { event.task_list = item.id.clone() }
+                    found = true
+                    break
+                }
+            }
+            if !found { return 2 }
+        }
+        if stored.next_id >= LOCAL_ID_LIMIT { return 4 }
+        event.local_id = stored.next_id
+        stored.next_id += 1
+        for item in stored_rows([event]) { stored.events.push(item.clone()) }
+        known.insert(key)
+        imported += 1
+    }
+    stored.next_list_id = list_next
+    if !write_task_storage(path, stored) { return 4 }
+    output("Imported ${imported} local events and tasks.\n")
+    0
+}

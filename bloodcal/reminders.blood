@@ -1,0 +1,236 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct ReminderReceipt { key: str, minute: i64, again: i64 = 0, title: str = "" }
+
+@derive(std.Json)
+struct ReminderLog { receipts: Vec<ReminderReceipt> }
+
+@derive(std.Json)
+struct ReminderKey { id: str, date: str, time: str, title: str, lead: str }
+
+fn reminder_now() -> i64 needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+    std.time.days_from_civil(dt.date) * 1440 + dt.time.hour.to_i64() * 60 + dt.time.minute.to_i64()
+}
+
+fn reminder_due(e: Event, now: i64) -> Option<i64> {
+    if e.undated || e.id.starts_with("omacal:") || (e.task && e.done) || e.reminder.is_empty() { return .None }
+    for i in 0..e.reminder.len() {
+        let c = e.reminder.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let lead = try { std.num.parse_u64(e.reminder)? } catch { _ => return .None }
+    if lead > 10080 { return .None }
+    let start = if e.all_day { 0i64 } else {
+        if !valid_time(e.time) { return .None }
+        let hour = (e.time.byte(0) - 48).to_i64() * 10 + (e.time.byte(1) - 48).to_i64()
+        let minute = (e.time.byte(3) - 48).to_i64() * 10 + (e.time.byte(4) - 48).to_i64()
+        hour * 60 + minute
+    }
+    let due = std.time.days_from_civil(e.date) * 1440 + start - lead.to_i64()
+    if due <= now && now - due <= 5 { .Some(due) } else { .None }
+}
+
+fn reminder_key(e: Event) -> str {
+    let identity = if e.local_id > 0 { "local:${e.local_id}" } else { e.id.clone() }
+    if e.remote {
+        let parts = e.id.split(":")
+        if parts.len() == 5 { identity = "${parts[0]}:${parts[1]}:${parts[2]}:${parts[3]}" }
+    }
+    std.json.encode(ReminderKey {
+        id: identity, date: std.time.format_date(e.date), time: e.time.clone(),
+        title: if e.id.is_empty() && e.local_id == 0 { e.title.clone() } else { "" }, lead: e.reminder.clone()
+    })
+}
+
+fn reminder_notify(e: Event) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, e.title)
+    std.sys.arg(mut cmd, "${std.time.format_date(e.date)} ${if e.all_day { "All day" } else { e.time }}")
+    std.sys.timeout(mut cmd, 2000000000u64)
+    try { let result = std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code { code: 0 }) } catch { _ => false }
+}
+
+fn reminder_load(path: str) -> Option<ReminderLog> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Some(ReminderLog { receipts: [] }) }
+        let raw = std.sys.Fs.read_text(path)?
+        .Some(std.json.decode<ReminderLog>(raw)?)
+    } catch { _ => .None }
+}
+
+fn reminder_save(path: str, log: ReminderLog) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(std.json.encode(log))
+    try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { _ => false }
+}
+
+fn reminder_seen(log: ReminderLog, key: str) -> bool {
+    for receipt in log.receipts {
+        if receipt.key == key { return true }
+    }
+    false
+}
+
+fn reminder_dispatch(dir: str, events: Vec<Event>, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lockpath = std.path.join(dir, "reminders.lock")
+    let path = std.path.join(dir, "reminders.json")
+    let fd = try { std.sys.Fs.open(lockpath, .ReadWriteCreateNoFollow)? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return }
+    let .Some(log) = reminder_load(path) else {
+        std.sys.Stdio.eprintln("Could not read reminder history.")
+        return
+    }
+    let recent = Vec.new<ReminderReceipt>()
+    for receipt in log.receipts {
+        if receipt.minute >= now - 20160 { recent.push(receipt.clone()) }
+    }
+    log.receipts = recent
+    for e in events {
+        if e.undated || (e.task && e.done) { continue }
+        let key = reminder_key(e)
+        let prior = log.clone()
+        if reminder_seen(log, key) {
+            let ready = false
+            for i in 0..log.receipts.len() {
+                let receipt = log.receipts[i]
+                if receipt.key == key && receipt.again > 0 && receipt.again <= now && now - receipt.again <= 60 {
+                    ready = true
+                    log.receipts[i].again = 0
+                    log.receipts[i].minute = now
+                    break
+                }
+            }
+            if !ready { continue }
+        } else {
+            if reminder_due(e, now).is_none() { continue }
+            log.receipts.push(ReminderReceipt { key: key.clone(), minute: now, title: e.title.clone() })
+        }
+        if !reminder_save(path, log) {
+            std.sys.Stdio.eprintln("Could not save reminder history.")
+            return
+        }
+        if !reminder_notify(e) {
+            log = move prior
+            if !reminder_save(path, log) { std.sys.Stdio.eprintln("Could not update reminder history.") }
+        }
+    }
+}
+
+fn check_reminders(events: Vec<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if events.is_empty() { return }
+    let now = reminder_now()
+    let .Some(dir) = data_dir() else { return }
+    if !ensure_data_dir(dir) { return }
+    let .Some(log) = reminder_load(std.path.join(dir, "reminders.json")) else { return }
+    for r in log.receipts {
+        if r.again > 0 && r.again <= now && now - r.again <= 60 { reminder_dispatch(dir, events, now); return }
+    }
+    for e in events {
+        if reminder_due(e, now).is_some() { reminder_dispatch(dir, events, now); return }
+    }
+}
+
+fn recent_reminders() -> Vec<ReminderReceipt> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let rows = Vec.new<ReminderReceipt>()
+    let .Some(dir) = data_dir() else { return rows }
+    let .Some(log) = reminder_load(std.path.join(dir, "reminders.json")) else { return rows }
+    let now = reminder_now()
+    for r in log.receipts {
+        if !r.title.is_empty() && now - r.minute <= 1440 { rows.push(r.clone()) }
+    }
+    rows
+}
+
+fn snooze(key: str, delay: i64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if delay < 0 || delay > 60 { return false }
+    let .Some(dir) = data_dir() else { return false }
+    let path = std.path.join(dir, "reminders.json")
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "reminders.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { _ => return false }
+    let .Some(log) = reminder_load(path) else { return false }
+    for i in 0..log.receipts.len() {
+        if log.receipts[i].key == key {
+            log.receipts[i].again = if delay == 0 { 0 } else { reminder_now() + delay }
+            return reminder_save(path, log)
+        }
+    }
+    false
+}
+
+fn draw_alerts(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Recent reminders", heading)
+    if s.alerts.is_empty() { v.text("empty", "No reminders in the last 24 hours.", body) }
+    v.scroll("alerts", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for i in 0..s.alerts.len() {
+            let r = s.alerts[i]
+            let info = if r.again > 0 { "Snoozed until ${clock_text(r.again % 1440)}" } else { "Delivered at ${clock_text(r.minute % 1440)}" }
+            v.text_box("name-${i}", "${r.title} · ${info}", .Fill, .Hug, body)
+            v.row("later-${i}", ui.Box { gap: 6.0 }) { mut v =>
+                for delay in [5i64, 15i64, 60i64] {
+                    v.button_box("delay-${delay}", "Snooze ${delay} min", .Hug, .Hug, button, .Snooze(i, delay))
+                }
+                if r.again > 0 { v.button_box("cancel", "Cancel snooze", .Hug, .Hug, button, .Snooze(i, 0)) }
+            }
+        }
+    }
+    v.button_box("close", "Done", .Hug, .Hug, button, .Cancel)
+}
+
+test "reminder due uses local event time and lead minutes" {
+    let d = std.time.parse_date("2026-12-22")?
+    let base = std.time.days_from_civil(d) * 1440
+    let e = Event { date: d, title: "Planning", time: "09:00", reminder: "15", id: "local:1" }
+    assert reminder_due(e, base + 525).is_some()
+    assert reminder_due(e, base + 524).is_none()
+    assert reminder_due(e, base + 530).is_some()
+    assert reminder_due(e, base + 531).is_none()
+    e.id = "omacal:123"
+    assert reminder_due(e, base + 525).is_none()
+    e.id = "local:1"
+    e.task = true
+    e.done = true
+    assert reminder_due(e, base + 525).is_none()
+    e.done = false
+    e.all_day = true
+    assert reminder_due(e, base - 15).is_some()
+    e.reminder = "10081"
+    assert reminder_due(e, base - 10081).is_none()
+}
+
+test "reminder keys distinguish occurrences and leads" {
+    let d = std.time.parse_date("2026-12-22")?
+    let e = Event { date: d, title: "Planning", time: "09:00", reminder: "15", id: "local:1" }
+    let key = reminder_key(e)
+    let log = ReminderLog { receipts: [ReminderReceipt { key: key.clone(), minute: 0 }] }
+    assert reminder_seen(log, key)
+    e.date = std.time.add_days(d, 1)
+    assert !reminder_seen(log, reminder_key(e))
+    e.date = d
+    e.reminder = "30"
+    assert !reminder_seen(log, reminder_key(e))
+}
+
+fn remind_once(dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let prefs = read_prefs()
+    if !prefs.reminders { return 0 }
+    let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return 4 }
+    if prefs.connected {
+        check_google_notifications()
+        for e in provider_rows() { rows.push(e.clone()) }
+    }
+    let today = bloodcal.calendar.today()
+    let alerts = Vec.new<Event>()
+    for e in expand(rows, std.time.add_days(today, -2), std.time.add_days(today, 8)) {
+        if !e.reminder.is_empty() && (prefs.quiet.is_empty() || !std.text.lower(e.title).contains(std.text.lower(prefs.quiet))) {
+            alerts.push(e.clone())
+        }
+    }
+    check_reminders(alerts)
+    0
+}

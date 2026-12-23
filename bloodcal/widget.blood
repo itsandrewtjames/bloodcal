@@ -1,0 +1,63 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct WidgetEvent {
+    title: str
+    date: str
+    time: str
+    allDay: bool
+    calendar: str
+    inProgress: bool
+}
+
+@derive(std.Json)
+struct WidgetFeed { version: u64, events: Vec<WidgetEvent> }
+
+fn widget_minutes(t: str) -> i64 {
+    if !valid_time(t) { return 0 }
+    (t.byte(0) - 48).to_i64() * 600 + (t.byte(1) - 48).to_i64() * 60 +
+    (t.byte(3) - 48).to_i64() * 10 + (t.byte(4) - 48).to_i64()
+}
+
+fn widget_end(e: Event) -> i64 {
+    let start = day_no(e.date) * 1440 + (if e.all_day { 0 } else { widget_minutes(e.time) })
+    let end_day = if cli_date(e.end_date) is .Some(d) { day_no(d) } else { day_no(e.date) }
+    if e.all_day { return (end_day + 1) * 1440 }
+    if valid_time(e.end_time) {
+        let end = end_day * 1440 + widget_minutes(e.end_time)
+        if end > start { return end }
+    }
+    start + 60
+}
+
+fn widget_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if args.len() != 2 || args[1] != "upcoming" {
+        std.sys.Stdio.eprintln("Usage: bloodcal widget upcoming")
+        return 2
+    }
+    let .Some(local) = load_events(std.path.join(dir, "events.json")) else { return 1 }
+    let rows = local.clone()
+    for e in subscribed_events(dir) { rows.push(e.clone()) }
+    let prefs = read_prefs()
+    if prefs.connected {
+        for e in provider_rows() { rows.push(e.clone()) }
+    }
+    let now = reminder_now()
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+    let upcoming = expand(rows, dt.date, std.time.add_days(dt.date, 7))
+    order_events(mut upcoming)
+    let result = Vec.new<WidgetEvent>()
+    for e in upcoming {
+        if prefs.hidden.contains(e.calendar_key) || e.task || widget_end(e) <= now { continue }
+        let start = day_no(e.date) * 1440 + (if e.all_day { 0 } else { widget_minutes(e.time) })
+        result.push(WidgetEvent {
+            title: e.title.clone(), date: std.time.format_date(e.date), time: e.time.clone(),
+            allDay: e.all_day, calendar: e.calendar.clone(), inProgress: start <= now
+        })
+        if result.len() >= 12 { break }
+    }
+    let json = std.json.encode(WidgetFeed { version: 1, events: result })
+    output("${json}\n")
+    0
+}

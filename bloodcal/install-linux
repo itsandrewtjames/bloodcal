@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+prefix=${PREFIX:-$HOME/.local}
+dest="$prefix/lib/bloodcal"
+[[ -x bloodcal && -x bloodcal-tray ]] || { echo 'Run ./build-linux and ./build-tray first.' >&2; exit 1; }
+if ldd ./bloodcal | grep -Ei 'wgpu|webkit|not found'; then
+    echo 'Expected the current native build and its graphics libraries.' >&2
+    exit 1
+fi
+if [[ -e $prefix/bin/bloodcal && ! -L $prefix/bin/bloodcal ]]; then
+    echo "Refusing to overwrite $prefix/bin/bloodcal" >&2
+    exit 1
+fi
+install -d "$prefix/bin" "$dest" "$prefix/share/applications" "$prefix/lib/systemd/user"
+for file in bloodcal bloodcal-tray run-linux; do
+    install -m755 "$file" "$dest/$file.new"
+    mv -f "$dest/$file.new" "$dest/$file"
+done
+install -m644 ../LICENSE "$dest/LICENSE"
+install -m644 graphics/LICENSE "$dest/LICENSE-ui"
+install -Dm644 skills/bloodcal/SKILL.md "$dest/skills/bloodcal/SKILL.md"
+./install-icon
+install -m644 bloodcal.desktop "$prefix/share/applications/"
+ln -sfn ../lib/bloodcal/run-linux "$prefix/bin/bloodcal"
+# Retire only the exact link made by the previous hybrid installer.
+if [[ $(readlink "$prefix/bin/bloodcal-engine" || true) == ../lib/bloodcal/bloodcal-engine ]]; then
+    unlink "$prefix/bin/bloodcal-engine"
+fi
+install -m644 systemd/* "$prefix/lib/systemd/user/"

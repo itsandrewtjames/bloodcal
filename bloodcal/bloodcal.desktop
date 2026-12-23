@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=BloodCal
+Comment=Manage calendars, events and tasks
+Exec=bloodcal
+Icon=bloodcal
+Terminal=false
+Categories=Office;Calendar;
+Keywords=Agenda;Events;Tasks;
+Actions=QuickAdd;Tray;
+
+[Desktop Action QuickAdd]
+Name=Quick create
+Exec=bloodcal --quick-add
+
+[Desktop Action Tray]
+Name=Show calendar tray
+Exec=bloodcal tray

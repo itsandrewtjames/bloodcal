@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+toolchain="$HOME/.local/opt/bloodcal/usr"
+export PATH="$HOME/.blood/bin:$toolchain/bin:$PATH"
+export LD_LIBRARY_PATH="$toolchain/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood check
+out="$PWD/bloodcal"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/app" "$stage/pkg"
+cp *.blood "$stage/app/"
+while read -r hash path; do
+    [[ $hash =~ ^[0-9a-f]{64}$ && $path =~ ^pkg/[a-z_]+(/[a-z_]+)?$ ]] || exit 1
+    mkdir -p "$stage/$path"
+    cp -R ".blood/pkgs/$hash/." "$stage/$path/"
+    chmod -R u+w "$stage/$path"
+done < <(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ { print hash,$2 }' package.lock)
+sed -n '/^    ffi:/,/^    } }/p' "$stage/pkg/ui/package.blood" > "$stage/ffi"
+sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["\."|include_dirs: ["pkg/ui"|; s|"pkg/ui/linux/wgpu_linux.c"|"pkg/ui/linux/native_linux.c"|; s|"optional=wgpu_native"|"EGL", "GLESv2", "wayland-egl"|; s|"-std=c23", "-I/usr/include/freetype2"|"-std=c23", "-DUI_LINUX_HAS_WGPU=1", "-I/usr/include/freetype2"|' "$stage/ffi"
+# Blood's loopback OAuth listener uses the system socket ABI.
+symbols=$(sed -n 's/.*Ffi { symbols: \[\(.*\)\] }.*/\1/p' package.blood)
+sed -i "s/symbols: \[/&$symbols, /" "$stage/ffi"
+cp graphics/native.c "$stage/pkg/ui/linux/native_linux.c"
+cp graphics/{shaders.h,common.glsl,vertex.glsl,fragment.glsl} "$stage/pkg/ui/linux/"
+find "$stage/pkg" "$stage/app" -name package.blood -delete
+{ echo 'Package { name: "bloodcal", entry: "bloodcal.main"'; cat "$stage/ffi"; echo '}'; } > "$stage/package.blood"
+find "$stage/pkg" -name '*_tests.blood' -delete
+cd "$stage"
+blood test -k bloodcal
+blood --db "$stage/gpu-store" build bloodcal.main -o "$out"

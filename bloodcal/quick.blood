@@ -1,0 +1,266 @@
+namespace bloodcal
+
+struct QuickClock { minutes: i64 }
+struct QuickRange { start: QuickClock, end: Option<QuickClock> }
+struct QuickText { value: str, next: u64 }
+
+fn quick_weekday(d: std.time.Date) -> i64 {
+    match std.time.weekday(d) {
+        .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6,
+    }
+}
+
+fn quick_day_word(word: str) -> i64 {
+    match word {
+        "mon" | "monday" => 0, "tue" | "tues" | "tuesday" => 1,
+        "wed" | "weds" | "wednesday" => 2, "thu" | "thur" | "thurs" | "thursday" => 3,
+        "fri" | "friday" => 4, "sat" | "saturday" => 5, "sun" | "sunday" => 6,
+        _ => -1,
+    }
+}
+
+fn quick_date_word(word: str, now: std.time.Date, next: bool) -> Option<std.time.Date> {
+    if word == "today" { return .Some(now) }
+    if word == "tomorrow" || word == "tmr" || word == "tmrw" { return .Some(std.time.add_days(now, 1)) }
+    let day = quick_day_word(word)
+    if day < 0 { return .None }
+    let offset = (day - quick_weekday(now) + 7) % 7
+    if offset == 0 && next { .Some(std.time.add_days(now, 7)) }
+    else { .Some(std.time.add_days(now, offset)) }
+}
+
+fn quick_iso_shape(word: str) -> bool {
+    if word.len() != 10 { return false }
+    if word.byte(4) != 45 || word.byte(7) != 45 { return false }
+    for i in 0..10 {
+        if i != 4 && i != 7 && (word.byte(i) < 48 || word.byte(i) > 57) { return false }
+    }
+    true
+}
+
+fn quick_number(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 2 { return .None }
+    let n = 0i64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_i64()
+    }
+    .Some(n)
+}
+
+fn quick_clock(raw: str, plain: bool) -> Option<QuickClock> {
+    let word = std.text.ascii_lower_str(raw)
+    if word == "noon" { return .Some(QuickClock { minutes: 720 }) }
+    if word == "midnight" { return .Some(QuickClock { minutes: 0 }) }
+    let body = word.clone()
+    let meridian = 0i64
+    if word.ends_with("am") || word.ends_with("pm") {
+        meridian = if word.ends_with("am") { 1 } else { 2 }
+        body = word[0..(word.len() - 2)].clone()
+    } else if word.ends_with("a") || word.ends_with("p") {
+        meridian = if word.ends_with("a") { 1 } else { 2 }
+        body = word[0..(word.len() - 1)].clone()
+    }
+    let parts = body.split(":")
+    if parts.len() > 2 || (parts.len() == 1 && meridian == 0 && !plain) { return .None }
+    let .Some(hour) = quick_number(parts[0]) else { return .None }
+    let minute = 0i64
+    if parts.len() == 2 {
+        if parts[1].len() != 2 { return .None }
+        let .Some(m) = quick_number(parts[1]) else { return .None }
+        minute = m
+    }
+    if minute >= 60 { return .None }
+    if meridian == 0 {
+        if hour >= 24 { return .None }
+    } else {
+        if hour < 1 || hour > 12 { return .None }
+        hour = hour % 12 + (if meridian == 2 { 12 } else { 0 })
+    }
+    .Some(QuickClock { minutes: hour * 60 + minute })
+}
+
+fn quick_range(raw: str, plain: bool) -> Option<QuickRange> {
+    let word = std.text.ascii_lower_str(raw)
+    let parts = if word.contains("–") { word.split("–") } else { word.split("-") }
+    if parts.len() == 1 {
+        let .Some(c) = quick_clock(word, plain) else { return .None }
+        return .Some(QuickRange { start: c, end: .None })
+    }
+    if parts.len() != 2 { return .None }
+    let .Some(end) = quick_clock(parts[1], true) else { return .None }
+    let start = quick_clock(parts[0], true)
+    if !parts[0].ends_with("am") && !parts[0].ends_with("pm") && !parts[0].ends_with("a") && !parts[0].ends_with("p") {
+        let suffix = if parts[1].ends_with("pm") { "pm" } else if parts[1].ends_with("am") { "am" } else { "" }
+        if !suffix.is_empty() {
+            if quick_clock("${parts[0]}${suffix}", false) is .Some(c) { start = .Some(c) }
+            if start is .Some(c) {
+                if c.minutes >= end.minutes {
+                    let other = if suffix == "pm" { "am" } else { "pm" }
+                    start = quick_clock("${parts[0]}${other}", false)
+                }
+            }
+        }
+    }
+    let .Some(first) = start else { return .None }
+    if first.minutes >= end.minutes { return .None }
+    .Some(QuickRange { start: first, end: .Some(end) })
+}
+
+fn quick_clock_text(c: QuickClock) -> str {
+    let hour = c.minutes / 60
+    let minute = c.minutes % 60
+    let h = if hour < 10 { "0${hour}" } else { "${hour}" }
+    let m = if minute < 10 { "0${minute}" } else { "${minute}" }
+    "${h}:${m}"
+}
+
+fn quick_location(words: Vec<str>, index: u64, prefix: str) -> Option<QuickText> {
+    let first = words[index]
+    let value = first[prefix.len()..first.len()].clone()
+    let next = index + 1
+    if value.is_empty() && next < words.len() {
+        value = words[next].clone()
+        next += 1
+    }
+    if value.is_empty() { return .None }
+    if value.starts_with("\"") {
+        value = value[1..value.len()].clone()
+        while !value.ends_with("\"") && next < words.len() {
+            value.push(" ")
+            value.push(words[next])
+            next += 1
+        }
+        if !value.ends_with("\"") { return .None }
+        value = value[0..(value.len() - 1)].clone()
+    }
+    if value.trim().is_empty() { return .None }
+    .Some(QuickText { value, next })
+}
+
+fn quick_event(text: str, now: std.time.Date) -> Option<Event> {
+    let words = Vec.new<str>()
+    for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    if words.is_empty() { return .None }
+    let task = false
+    let i = 0u64
+    let first = std.text.ascii_lower_str(words[0])
+    if first == "task:" || first == "todo:" || first == "task" || first == "todo" {
+        task = true
+        i = 1
+    }
+    let title = Vec.new<str>()
+    let date = now
+    let has_date = false
+    let clock = Option<QuickRange>.None
+    let location = ""
+    let all_day = false
+    while i < words.len() {
+        let original = words[i]
+        let word = std.text.ascii_lower_str(original)
+        let clean = if word.ends_with(",") { word[0..(word.len() - 1)].clone() } else { word.clone() }
+        let loc_prefix = if word.starts_with("location:") { "location:" }
+            else if word.starts_with("place:") { "place:" }
+            else if word.starts_with("loc:") { "loc:" }
+            else if word.starts_with("@") { "@" } else { "" }
+        if !loc_prefix.is_empty() {
+            if !location.is_empty() { return .None }
+            let .Some(loc) = quick_location(words, i, loc_prefix) else { return .None }
+            location = loc.value
+            i = loc.next
+            continue
+        }
+        if clean == "all" && i + 1 < words.len() && std.text.ascii_lower_str(words[i + 1]) == "day" {
+            all_day = true
+            i += 2
+            continue
+        }
+        let date_word = clean.clone()
+        let next = false
+        let advance = 1u64
+        if (clean == "on" || clean == "next" || clean == "this") && i + 1 < words.len() {
+            let candidate = std.text.ascii_lower_str(words[i + 1])
+            let candidate = if candidate.ends_with(",") { candidate[0..(candidate.len() - 1)].clone() } else { candidate }
+            if quick_date_word(candidate, now, clean == "next").is_some() || quick_iso_shape(candidate) {
+                date_word = candidate
+                next = clean == "next"
+                advance = 2
+            }
+        }
+        let parsed = quick_date_word(date_word, now, next)
+        if quick_iso_shape(date_word) {
+            parsed = .Some(try { std.time.parse_date(date_word)? } catch { _ => return .None })
+        }
+        if parsed is .Some(d) {
+            if has_date { return .None }
+            date = d
+            has_date = true
+            i += advance
+            continue
+        }
+        if clean == "at" && i + 1 < words.len() {
+            let candidate = std.text.ascii_lower_str(words[i + 1])
+            let candidate = if candidate.ends_with(",") { candidate[0..(candidate.len() - 1)].clone() } else { candidate }
+            if quick_range(candidate, true) is .Some(r) {
+                if clock.is_some() { return .None }
+                clock = .Some(r)
+                i += 2
+                continue
+            }
+            if !location.is_empty() { return .None }
+            let .Some(loc) = quick_location(words, i + 1, "") else { return .None }
+            location = loc.value
+            i = loc.next
+            continue
+        }
+        if quick_range(clean, false) is .Some(r) {
+            if clock.is_some() { return .None }
+            clock = .Some(r)
+            i += 1
+            continue
+        }
+        title.push(original.clone())
+        i += 1
+    }
+    if title.is_empty() || (all_day && clock.is_some()) { return .None }
+    let start = if clock is .Some(r) { quick_clock_text(r.start) } else if all_day { "00:00" } else { "09:00" }
+    let end = ""
+    if clock is .Some(r) {
+        if r.end is .Some(c) { end = quick_clock_text(c) }
+    }
+    .Some(Event { date, title: std.text.join(title, " "), time: start, end_time: end, all_day, location, task })
+}
+
+test "quick add parses dates times ranges locations and tasks" {
+    let now = std.time.parse_date("2026-12-22")?
+    let .Some(e) = quick_event("Design review tomorrow at 2-3pm loc:\"North Room\"", now) else { assert false; return }
+    assert e.title == "Design review"
+    assert std.time.format_date(e.date) == "2026-12-23"
+    assert e.time == "14:00"
+    assert e.end_time == "15:00"
+    assert e.location == "North Room"
+    let .Some(t) = quick_event("task: Send report next Tuesday at 9:30am", now) else { assert false; return }
+    assert t.task
+    assert t.title == "Send report"
+    assert std.time.format_date(t.date) == "2026-12-29"
+    assert t.time == "09:30"
+}
+
+test "quick add handles plain titles ISO dates and invalid input" {
+    let now = std.time.parse_date("2026-12-22")?
+    let .Some(e) = quick_event("Lunch on 2027-01-02 at Cafe", now) else { assert false; return }
+    assert e.title == "Lunch"
+    assert e.location == "Cafe"
+    assert std.time.format_date(e.date) == "2027-01-02"
+    let .Some(p) = quick_event("Read a book", now) else { assert false; return }
+    assert p.title == "Read a book"
+    assert p.time == "09:00"
+    assert std.time.format_date(p.date) == "2026-12-22"
+    assert quick_event("Meeting 2026-02-30", now).is_none()
+    assert quick_event("Meeting today tomorrow", now).is_none()
+    assert quick_event("Meeting all day at 2pm", now).is_none()
+    assert quick_event("", now).is_none()
+}

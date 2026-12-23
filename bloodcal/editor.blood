@@ -1,0 +1,320 @@
+namespace bloodcal
+
+struct Editor {
+    zone: ui.TextField = ui.TextField {}
+    task_list: str = "local"
+    notify_guests: bool = false
+    make_meet: bool = false
+    original: Event
+    guests: ui.TextField
+    count: ui.TextField
+    days: ui.TextField
+    every: ui.TextField
+    end_date: ui.TextField
+    title: ui.TextField
+    date: ui.TextField
+    time: ui.TextField
+    end: ui.TextField
+    location: ui.TextField
+    notes: ui.TextField
+    until: ui.TextField
+    reminder: ui.TextField
+    all_day: bool
+    repeat: str
+}
+
+enum EditMsg {
+    Zone(ui.FieldChange), Guests(ui.FieldChange),
+    Count(ui.FieldChange),
+    Days(ui.FieldChange),
+    Interval(ui.FieldChange),
+    LastDate(ui.FieldChange),
+    Title(ui.FieldChange), Date(ui.FieldChange), Time(ui.FieldChange),
+    End(ui.FieldChange), Location(ui.FieldChange), Notes(ui.FieldChange),
+    Until(ui.FieldChange), Reminder(ui.FieldChange),
+    Notify, Meet, AllDay, Repeat(str)
+}
+
+fn editor_field(value: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(value)
+    f
+}
+
+fn new_editor(day: std.time.Date) -> Editor {
+    edit_event(Event { date: day, title: "", time: "09:00" })
+}
+
+fn edit_event(e: Event) -> Editor {
+    Editor {
+        original: e.clone(),
+        task_list: task_list_id(e),
+        guests: editor_field(e.guests.clone()),
+        count: editor_field(e.count.clone()),
+        days: editor_field(e.days.clone()),
+        every: editor_field(e.every.clone()),
+        end_date: editor_field(e.end_date.clone()),
+        title: editor_field(e.title.clone()),
+        date: editor_field(if e.task && e.undated { "" } else { std.time.format_date(e.date) }),
+        time: editor_field(e.time.clone()),
+        end: editor_field(e.end_time.clone()),
+        location: editor_field(e.location.clone()),
+        notes: editor_field(e.notes.clone()),
+        until: editor_field(e.until.clone()),
+        reminder: editor_field(e.reminder.clone()),
+        all_day: e.all_day,
+        repeat: e.repeat.clone(),
+    }
+}
+
+fn update_editor(mut ed: Editor, move msg: EditMsg) {
+    match move msg {
+        .Zone(c) => { ed.zone.apply_change(c); return }
+        .Guests(c) => { ed.guests.apply_change(c); return }
+        .Count(c) => { ed.count.apply_change(c); return }
+        .Days(c) => { ed.days.apply_change(c); return }
+        .Interval(c) => { ed.every.apply_change(c); return }
+        .LastDate(c) => { ed.end_date.apply_change(c); return }
+        .Title(c) => { ed.title.apply_change(c); return }
+        .Date(c) => { ed.date.apply_change(c); if ed.original.task && ed.date.value.trim().is_empty() { ed.all_day = true }; return }
+        .Time(c) => { ed.time.apply_change(c); return }
+        .End(c) => { ed.end.apply_change(c); return }
+        .Location(c) => { ed.location.apply_change(c); return }
+        .Notes(c) => { ed.notes.apply_change(c); return }
+        .Until(c) => { ed.until.apply_change(c); return }
+        .Reminder(c) => { ed.reminder.apply_change(c); return }
+        .Notify => { ed.notify_guests = !ed.notify_guests; return }
+        .Meet => { ed.make_meet = !ed.make_meet; return }
+        .AllDay => { ed.all_day = !ed.all_day; return }
+        .Repeat(r) => {
+            if r != "weekly" { ed.days.set("") }
+            if r.is_empty() { ed.count.set(""); ed.every.set(""); ed.until.set("") }
+            ed.repeat = move r
+            return
+        }
+    }
+}
+
+fn editor_date(value: str) -> Option<std.time.Date> {
+    let d = try { std.time.parse_date(value)? } catch { _ => return .None }
+    .Some(d)
+}
+
+fn editor_error(ed: Editor) -> str {
+    if ed.title.value.trim().is_empty() { return "Enter a title." }
+    let d = if ed.original.task && ed.date.value.trim().is_empty() { std.time.Date { year: 1970, month: 1, day: 1 } } else {
+        let .Some(date) = editor_date(ed.date.value) else { return "Enter a valid date as YYYY-MM-DD." }
+        date
+    }
+    if ed.original.task && ed.date.value.trim().is_empty() && !ed.all_day { return "A timed task needs a due date." }
+    if ed.original.task && ed.date.value.trim().is_empty() && !ed.repeat.is_empty() { return "A repeating task needs a due date." }
+    let rule = Event { date: d, time: "", title: "", end_date: ed.end_date.value.trim(), task: ed.original.task,
+        repeat: ed.repeat.clone(), every: ed.every.value.trim(), count: ed.count.value.trim(), until: ed.until.value.trim(), days: ed.days.value.trim() }
+    if !valid_series(rule) { return "Check last date and repeat settings. Use a count or an end date." }
+    if !ed.all_day {
+        if !valid_time(ed.time.value) { return "Enter a start time as HH:MM." }
+        if !ed.end.value.is_empty() {
+            if !valid_time(ed.end.value) { return "Enter an end time as HH:MM." }
+            let later = false
+            for i in 0..5 {
+                if ed.end.value.byte(i) != ed.time.value.byte(i) {
+                    later = ed.end.value.byte(i) > ed.time.value.byte(i)
+                    break
+                }
+            }
+            if !later && span_days(rule) == 0 { return "End time must follow start time." }
+        }
+    }
+    if !ed.repeat.is_empty() && !ed.until.value.is_empty() {
+        let .Some(until) = editor_date(ed.until.value) else { return "Enter a valid repeat end date." }
+        if std.time.days_from_civil(until) < std.time.days_from_civil(d) { return "Repeat end must follow the event date." }
+    }
+    if !ed.reminder.value.is_empty() {
+        for i in 0..ed.reminder.value.len() {
+            let b = ed.reminder.value.byte(i)
+            if b < 48 || b > 57 { return "Enter reminder minutes from 0 to 10080." }
+        }
+        let minutes = try { std.num.parse_u64(ed.reminder.value)? } catch { _ => return "Enter reminder minutes from 0 to 10080." }
+        if minutes > 10080 { return "Enter reminder minutes from 0 to 10080." }
+    }
+    ""
+}
+
+fn editor_value(ed: Editor) -> Option<Event> {
+    if !editor_error(ed).is_empty() { return .None }
+    let undated = ed.original.task && ed.date.value.trim().is_empty()
+    let d = if undated { std.time.Date { year: 1970, month: 1, day: 1 } } else {
+        let .Some(date) = editor_date(ed.date.value) else { return .None }
+        date
+    }
+    let e = Event {
+        date: d, undated: undated, task_list: if ed.original.task && ed.task_list != "local" { ed.task_list.clone() } else { "" }, notify_guests: ed.notify_guests, make_meet: ed.make_meet,
+        guests: ed.guests.value.trim().clone(),
+        count: if ed.repeat.is_empty() { "" } else { ed.count.value.trim().clone() },
+        days: if ed.repeat.is_empty() { "" } else { ed.days.value.trim().clone() },
+        every: if ed.repeat.is_empty() { "" } else { ed.every.value.trim().clone() },
+        end_date: ed.end_date.value.trim().clone(),
+        title: ed.title.value.trim().clone(),
+        time: if ed.all_day { "00:00" } else { ed.time.value.clone() },
+        end_time: if ed.all_day { "" } else { ed.end.value.clone() },
+        all_day: ed.all_day,
+        location: ed.location.value.clone(),
+        notes: ed.notes.value.clone(),
+        repeat: ed.repeat.clone(),
+        until: if ed.repeat.is_empty() { "" } else { ed.until.value.clone() },
+        reminder: ed.reminder.value.clone(),
+        ..ed.original.clone()
+    }
+    .Some(e)
+}
+
+fn draw_editor(s: State, mut v: ui.View<Msg>) {
+    let label = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 13.0 } })
+    let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
+    let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 15.0 } })
+    let field = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), border: .Some(s.theme.border), border_w: 1.0, pressed_border: .Some(s.theme.accent), pad: ui.Insets.xy(12.0, 9.0), radius: 8.0 })
+    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), pad: ui.Insets.xy(12.0, 7.0), radius: 8.0 })
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), pad: ui.Insets.xy(12.0, 7.0), radius: 8.0 })
+    let spec = ui.FieldSpec { style: field }
+    v.col("edit-root", ui.Box { h: .Fill, gap: 12.0, style: dialog_style(s.theme, mut v) }) { mut v =>
+        v.text("edit-heading", if s.editor.original.task { "Task" } else if s.editing { "Edit event" } else { "New event" }, title)
+        v.scroll("edit-scroll", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+            v.text("title-label", "Title", label)
+            v.text_field("edit-title", "Title", s.editor.title, spec, { move c => Msg.Editor(.Title(move c)) })
+            if s.linked && !s.editing {
+                v.text("calendar-label", "Calendar", label)
+                v.col("destination", ui.Box { gap: 5.0 }) { mut v =>
+                    v.button_box("local", "Local", .Hug, .Hug, if s.destination == 0 { active } else { button }, .Destination(0))
+                    for i in 0..s.connected.len() {
+                        v.button_box("cal-${i}", s.connected[i].summary, .Hug, .Hug, if s.destination == i+1 { active } else { button }, .Destination(i+1))
+                    }
+                }
+            }
+            if s.editor.original.remote || s.destination > 0 {
+                v.text_box("link-warning", if s.editor.original.remote && !s.editor.original.repeat.is_empty() { "Saving or deleting affects only this occurrence on your connected calendar." } else { "Saving changes your connected calendar. Timed events need an end time." }, .Fill, .Hug, label)
+            }
+            if s.editor.original.task && !s.editor.original.remote && s.destination == 0 {
+                v.text("task-list-label", "Task list", label)
+                for item in s.task_lists {
+                    v.button_box("task-list-${item.id}", item.name.clone(), .Hug, .Hug, if s.editor.task_list == item.id { active } else { button }, .TaskList(item.id.clone()))
+                }
+            }
+            v.row("date-row", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                    v.col("start", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("date-label", if s.editor.original.task { "Due date (YYYY-MM-DD, optional)" } else { "Date (YYYY-MM-DD)" }, label)
+                        v.text_field("edit-date", "Date", s.editor.date, spec, { move c => Msg.Editor(.Date(move c)) })
+                    }
+                    if !s.editor.original.task {
+                    v.col("end", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("end_date-label", "Through (optional)", label)
+                        v.text_field("edit-end_date", "Through (optional)", s.editor.end_date, spec, { move c => Msg.Editor(.LastDate(move c)) })
+                    }
+                    }
+                }
+            v.button_box("all-day", if s.editor.all_day { "✓ All day" } else { "All day" }, .Hug, .Hug, if s.editor.all_day { active } else { button }, .Editor(.AllDay))
+            if !s.editor.all_day {
+                v.row("time-row", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                    v.col("start", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("time-label", "Start (HH:MM)", label)
+                        v.text_field("edit-time", "Start time", s.editor.time, spec, { move c => Msg.Editor(.Time(move c)) })
+                    }
+
+                    v.col("end", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("end-label", if s.destination > 0 || s.editor.original.remote { "End (HH:MM)" } else { "End (optional)" }, label)
+                        v.text_field("edit-end", "End time", s.editor.end, spec, { move c => Msg.Editor(.End(move c)) })
+                    }
+
+                }
+            }
+            if (!s.editor.all_day && s.editor.repeat.is_empty()) || !s.editor.zone.value.is_empty() {
+                v.row("zone-entry", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text_field("source-zone", "Input time zone, e.g. Asia/Tokyo", s.editor.zone, spec, { move c => Msg.Editor(.Zone(move c)) })
+                    v.button_box("convert-zone", "Convert to local time", .Hug, .Hug, button, .ConvertZone)
+                }
+            }
+            v.text("location-label", "Location", label)
+            v.text_field("edit-location", "Location", s.editor.location, spec, { move c => Msg.Editor(.Location(move c)) })
+            if (s.editor.original.id.starts_with("google:") || (s.destination > 0 && s.destination <= s.connected.len() && s.connected[s.destination-1].id.starts_with("google:"))) {
+                if !s.editing {
+                    v.button_box("meet", if s.editor.make_meet { "✓ Add Google Meet" } else { "Add Google Meet" }, .Hug, .Hug, if s.editor.make_meet { active } else { button }, .Editor(.Meet))
+                }
+                v.button_box("notify", if s.editor.notify_guests { "✓ Email guests on save or cancellation" } else { "Do not request email updates" }, .Hug, .Hug, if s.editor.notify_guests { active } else { button }, .Editor(.Notify))
+                v.text("guests-label", "Guests (comma-separated email addresses)", label)
+                v.text_field("edit-guests", "Guests (comma-separated email addresses)", s.editor.guests, spec, { move c => Msg.Editor(.Guests(move c)) })
+            }
+            v.text("notes-label", "Notes", label)
+            v.text_field("edit-notes", "Notes", s.editor.notes, spec, { move c => Msg.Editor(.Notes(move c)) })
+            if !s.editor.original.remote {
+            v.text("repeat-label", "Repeat", label)
+            v.row("repeat-options", ui.Box { gap: 6.0 }) { mut v =>
+                for r in ["", "daily", "weekdays", "weekly", "monthly", "yearly"] {
+                    let name = match r { "" => "Never", "daily" => "Daily", "weekdays" => "Weekdays", "weekly" => "Weekly", "monthly" => "Monthly", _ => "Yearly" }
+                    v.button_box("repeat-${name}", name, .Hug, .Hug, if s.editor.repeat == r { active } else { button }, .Editor(.Repeat(r.clone())))
+                }
+            }
+            if !s.editor.repeat.is_empty() {
+                v.text("every-label", "Every N periods", label)
+                v.text_field("edit-every", "Every N periods", s.editor.every, spec, { move c => Msg.Editor(.Interval(move c)) })
+            if s.editor.repeat == "weekly" {
+                v.text("days-label", "Weekly days (MO,WE,FR)", label)
+                v.text_field("edit-days", "Weekly days (MO,WE,FR)", s.editor.days, spec, { move c => Msg.Editor(.Days(move c)) })
+            }
+            v.text("count-label", "Occurrence count", label)
+                v.text_field("edit-count", "Occurrence count", s.editor.count, spec, { move c => Msg.Editor(.Count(move c)) })
+            v.text("until-label", "Repeat until (YYYY-MM-DD, optional)", label)
+                v.text_field("edit-until", "Repeat until", s.editor.until, spec, { move c => Msg.Editor(.Until(move c)) })
+            }
+            }
+            v.text("reminder-label", "Reminder minutes before (optional)", label)
+            v.text_field("edit-reminder", "Reminder minutes", s.editor.reminder, spec, { move c => Msg.Editor(.Reminder(move c)) })
+        }
+        if !s.notice.is_empty() { v.text_box("save-error", s.notice, .Fill, .Hug, label) }
+        let error = editor_error(s.editor)
+        if !error.is_empty() { v.text("edit-error", error, body) }
+        v.row("edit-actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if s.editing { v.button_box("delete", "Delete…", .Hug, .Hug, button, .Delete) }
+            v.spacer("action-gap", .Fill, .Hug)
+            if (s.editor.original.remote || s.destination > 0) && !s.editor.notify_guests {
+                v.button_box("queue", "Save on next sync", .Hug, .Hug, button, .QueueSave)
+            }
+            v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
+            v.button_box("save", if s.editing { "Save changes" } else { "Create" }, .Hug, .Hug, active, .Save)
+        }
+    }
+}
+
+test "editor validates and preserves event metadata" {
+    let d = std.time.parse_date("2026-12-22")?
+    let e = Event { date: d, title: "Planning", time: "09:00", end_time: "10:00", id: "abc", calendar: "Work", color: "#123456", repeat: "weekly", until: "2027-01-22", reminder: "15" }
+    let ed = edit_event(e)
+    let .Some(saved) = editor_value(ed) else { assert false; return }
+    assert saved.id == "abc"
+    assert saved.calendar == "Work"
+    assert saved.repeat == "weekly"
+    assert saved.end_time == "10:00"
+    ed.end.set("08:00")
+    assert editor_value(ed).is_none()
+    ed.all_day = true
+    let .Some(day) = editor_value(ed) else { assert false; return }
+    assert day.time == "00:00"
+    assert day.end_time == ""
+    ed.until.set("2026-12-01")
+    assert editor_value(ed).is_none()
+}
+
+test "editor validates input" {
+    let d = std.time.parse_date("2026-12-22")?
+    let ed = new_editor(d)
+    assert editor_value(ed).is_none()
+    ed.title.set("Meeting")
+    ed.date.set("2026-02-30")
+    assert editor_value(ed).is_none()
+    ed.date.set("2026-12-22")
+    ed.time.set("24:00")
+    assert editor_value(ed).is_none()
+    ed.time.set("09:00")
+    ed.reminder.set("10081")
+    assert editor_value(ed).is_none()
+    ed.reminder.set("30")
+    assert editor_value(ed).is_some()
+}

@@ -1,0 +1,580 @@
+namespace bloodcal
+
+enum Msg {
+    Visibility(str), ConvertZone, QueueSave, ForgetWrite(str), Snooze(u64, i64), SyncPoll, DismissChange(str), TaskList(str), TaskListName(ui.FieldChange), CreateTaskList, DeleteTaskList, SelectTaskList(str),
+    ZoneInput(ui.FieldChange), Resize(u64, i64), Setting(u64), Command(u64), Move(i64), Period(i64), Today, Pick(std.time.Date), View(u64), Panel(str),
+    New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
+    Cancel, Query(ui.FieldChange), Scope(bool), Following, Tick, Refresh, Link, Full,
+    Step(i64), Open, Destination(u64), RemoveSelected,
+    Reply(str), SendReply, EditLinked, Join, Weather, Quick, Preview, Drop(u64, std.time.Date, i64), SyncCalendars
+}
+
+struct State {
+    day: std.time.Date
+    outbox: Outbox = Outbox {}
+    choices: Vec<Destination> = []
+    alerts: Vec<ReminderReceipt> = []
+    sync_started: i64 = 0
+    changes: Vec<GoogleChange> = []
+    task_lists: Vec<TaskList> = []
+    task_filter: str = ""
+    task_list_edit: ui.TextField = ui.TextField {}
+    zone_input: ui.TextField = ui.TextField {}
+    zone_labels: Vec<str> = []
+    minute: i64 = 0
+    prefs: Preferences = Preferences {}
+    now: std.time.Date
+    theme: ui.Theme
+    feeds: Vec<Event> = []
+    local: Vec<Event>
+    events: Vec<Event> = []
+    calendar_rows: Vec<Event> = []
+    calendar_day: Option<std.time.Date> = .None
+    calendar_index: u64 = 0
+    linked: bool = false
+    connected: Vec<Destination> = []
+    destination: u64 = 0
+    view: u64 = 3
+    panel: str = ""
+    return_panel: str = ""
+    query: ui.TextField = ui.TextField {}
+    editor: Editor
+    editing: bool = false
+    single: bool = false
+    following: bool = false
+    selected: u64 = 0
+    notice: str = ""
+    response: str = ""
+    linked_rows: Vec<Event> = []
+    fetched: str = ""
+    ticks: u64 = 0
+    unanswered: u64 = 0
+}
+
+fn refresh(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    s.zone_labels = []
+    if s.view <= 2 && !s.prefs.second_zone.is_empty() {
+        s.zone_labels = secondary_hours(s.day, s.prefs.second_zone)
+    }
+    let start = month_grid(s.day, s.prefs.week_start)
+    let end = std.time.add_days(start, 41)
+    if s.view == 2 && (s.prefs.rolling || s.prefs.week_days != 7) {
+        start = s.day
+        end = std.time.add_days(s.day, s.prefs.week_days.to_i64()-1)
+    }
+    if (s.view >= 4 && s.panel != "list") || s.panel == "search" || s.panel == "tasks" {
+        start = std.time.Date { year: s.day.year, month: 1, day: 1 }
+        end = std.time.Date { year: s.day.year, month: 12, day: 31 }
+    } else if s.panel == "list" {
+        start = s.day
+        end = std.time.add_days(start, 89)
+    }
+    if s.panel == "invitations" {
+        start = s.now
+        end = std.time.add_days(start, 366)
+    }
+    let rows = if s.panel == "search" || s.panel == "tasks" { s.local.clone() } else { expand(s.local, start, end) }
+    for e in if s.panel == "search" { s.feeds.clone() } else { expand(s.feeds, start, end) } { rows.push(Event { read_only: true, ..e.clone() }) }
+    s.unanswered = 0
+    if s.linked {
+        if s.fetched.is_empty() {
+            s.changes = google_changes()
+            s.connected = destinations()
+            s.linked_rows = provider_rows()
+            s.fetched = "cached"
+        }
+        for e in s.linked_rows {
+            if e.pending_reply && day_no(e.date) >= day_no(s.now) { s.unanswered += 1 }
+        }
+        let linked = if s.panel == "search" || s.panel == "tasks" { s.linked_rows.clone() } else { expand(s.linked_rows, start, end) }
+        for e in linked { rows.push(e.clone()) }
+    }
+    if s.panel.is_empty() { rows = visible_segments(rows, start, end) }
+    order_events(mut rows)
+    // Preserve the selected meeting when closing details or refreshing the cache.
+    let previous = if s.selected < s.events.len() && s.events[s.selected].remote &&
+        bloodcal.calendar.same_day(s.events[s.selected].date, s.day) {
+        s.events[s.selected].id.clone()
+    } else { "" }
+    s.events = show_rows(rows, s.prefs, s.panel)
+    s.selected = s.events.len()
+    for i in 0..s.events.len() {
+        if !bloodcal.calendar.same_day(s.events[i].date, s.day) { continue }
+        if s.selected == s.events.len() { s.selected = i }
+        if previous.is_empty() || s.events[i].id == previous { s.selected = i; break }
+    }
+}
+
+fn close_panel(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    s.panel = ""
+    s.return_panel = ""
+    s.editing = false
+    s.single = false
+    s.following = false
+    s.destination = 0
+    refresh(mut s)
+}
+
+fn begin_edit(mut s: State, index: u64) needs { std.sys.Process, std.sys.Env } {
+    if index >= s.events.len() { return }
+    if s.panel == "list" || s.panel == "search" || s.panel == "tasks" || s.panel == "invitations" {
+        s.return_panel = s.panel.clone()
+    }
+    s.selected = index
+    let e = whole_event(s.events[index])
+    if !e.undated && (!e.task || day_no(e.date) != 0) { s.day = e.date }
+    s.editing = true
+    s.single = false
+    s.following = false
+    s.destination = 0
+    if e.read_only {
+        s.editor = edit_event(e)
+        s.panel = "details"
+        return
+    }
+    if e.remote {
+        s.editor = edit_event(e)
+        s.panel = "details"
+        return
+    } else if !e.repeat.is_empty() {
+        s.panel = "scope"
+        return
+    } else { s.editor = edit_event(e) }
+    s.panel = "edit"
+}
+
+fn saved_rows(fallback: Vec<Event>) -> Vec<Event> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if data_dir() is .Some(dir) {
+        if load_events(std.path.join(dir, "events.json")) is .Some(rows) { return rows }
+    }
+    fallback.clone()
+}
+
+fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let replacement: Option<Event> = .None
+    if !deleting {
+        let .Some(item) = editor_value(s.editor) else { return }
+        replacement = .Some(item)
+    }
+    let e = Event { notify_guests: s.editor.notify_guests, ..s.editor.original.clone() }
+    if e.read_only { return }
+    if e.remote || s.destination > 0 {
+        if e.remote && (!s.linked || !e.can_edit) { return }
+        let ok = false
+        if deleting { ok = provider_save("delete", e, "") }
+        else if replacement is .Some(item) {
+            if s.destination > 0 && s.destination <= s.connected.len() {
+                ok = provider_save("create", item, s.connected[s.destination-1].id)
+            } else if e.remote { ok = provider_save("update", item, "") }
+        }
+        s.fetched = ""
+        if !ok {
+            s.notice = "The calendar service did not confirm this change. Refresh before retrying."
+            return
+        }
+    } else {
+        if !deleting && (s.editor.make_meet || !s.editor.guests.value.is_empty()) {
+            s.notice = "Choose a connected Google calendar to add guests or a meeting."
+            return
+        }
+        let idx = if s.editing { e.source } else { s.local.len() }
+        let updated = if s.editing && s.following { following_rows(s.local, idx, e.date, replacement) }
+            else { apply_edit(s.local, idx, e.date, s.single, replacement) }
+        if !commit_local(s.local, updated) {
+            s.notice = "Save failed or data changed. Cancel and refresh before retrying."
+            return
+        }
+        s.local = saved_rows(updated)
+    }
+    if replacement is .Some(item) { if !item.undated { s.day = item.date } }
+    close_panel(mut s)
+}
+
+fn toggle_task(mut s: State, index: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if index >= s.events.len() { return }
+    let e = whole_event(s.events[index])
+    if !e.task || e.read_only { return }
+    if e.remote {
+        if provider_save("update", Event { done: !e.done, ..e.clone() }, "") {
+            s.fetched = ""
+            s.panel = "tasks"
+            refresh(mut s)
+        } else { s.notice = "Could not change this task. Refresh to check its status." }
+        return
+    }
+    let changed = Event { done: !e.done, repeat: "", until: "", every: "", days: "", count: "", excluded: "", ..e.clone() }
+    let rows = if e.done { apply_edit(s.local, e.source, e.date, false, .Some(changed)) } else { complete_local_task(s.local, e) }
+    if commit_local(s.local, rows) { s.local = saved_rows(rows); refresh(mut s) }
+    else { s.notice = "Task changed elsewhere or could not be saved. Refresh and retry." }
+}
+
+fn move_period(day: std.time.Date, view: u64, n: i64) -> std.time.Date {
+    if view == 1 { std.time.add_days(day, n) }
+    else if view == 2 { std.time.add_days(day, 7 * n) }
+    else if view == 3 { std.time.add_months(day, n) }
+    else { std.time.add_months(day, 12 * n) }
+}
+
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    s.now = bloodcal.calendar.today()
+    s.minute = reminder_now() % 1440
+    s.theme = palette()
+    s.ticks += 1
+    if s.panel.is_empty() && s.linked && s.ticks % 4 == 0 {
+        s.fetched = ""
+        refresh(mut s)
+    }
+    if s.panel.is_empty() {
+        if data_dir() is .Some(dir) {
+            if load_events(std.path.join(dir, "events.json")) is .Some(rows) {
+                if encode_events(rows) != encode_events(s.local) {
+                    s.local = move rows
+                    refresh(mut s)
+                }
+            }
+        }
+    }
+    if s.prefs.reminders {
+        if data_dir() is .Some(dir) { let _ = remind_once(dir) }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if !(msg is .Tick) && !(msg is .SyncPoll) && !(msg is .Editor(_)) {
+        if s.panel.is_empty() && s.calendar_day.is_none() &&
+            !(msg is .Move(_)) && !(msg is .View(_)) && !(msg is .Period(_)) &&
+            !(msg is .Step(_)) && !(msg is .Today) && !(msg is .Refresh) {
+            s.calendar_day = .Some(s.day)
+            s.calendar_index = s.selected
+            s.calendar_rows = s.events.clone()
+        }
+        s.notice = ""
+    }
+    match move msg {
+        .Move(n) => { s.day = std.time.add_days(s.day, n); refresh(mut s) }
+        .Period(n) => {
+            s.day = if s.view == 2 { std.time.add_days(s.day, s.prefs.week_days.to_i64() * n) }
+                else { move_period(s.day, s.view, n) }
+            refresh(mut s)
+        }
+        .Setting(i) => {
+            if i <= 5 { s.prefs.default_view = i }
+            else if i <= 17 { s.prefs.week_days = i-10 }
+            else if i == 20 { s.prefs.rolling = !s.prefs.rolling }
+            else if i == 21 { s.prefs.hide_done = !s.prefs.hide_done }
+            else if i == 22 { s.prefs.combine = !s.prefs.combine }
+            else if i == 23 { s.prefs.reminders = !s.prefs.reminders }
+            else if i == 24 && s.prefs.hour_height > 36 { s.prefs.hour_height -= 12 }
+            else if i == 25 && s.prefs.hour_height < 96 { s.prefs.hour_height += 12 }
+            else if i == 26 { s.prefs.fahrenheit = !s.prefs.fahrenheit }
+            else if i >= 30 && i <= 36 { s.prefs.week_start = i - 30 }
+            if s.panel.is_empty() && !write_prefs(s.prefs) { s.notice = "Cannot save timeline scale." }
+        }
+        .Command(i) => {
+            let action: Msg = match i {
+                0 => .New
+                1 => .Quick
+                2 => .NewTask
+                3 => .Panel("search")
+                4 => .Panel("tasks")
+                5 => .Panel("list")
+                6 => .Today
+                12 => .Panel("prefs")
+                13 => .Panel("help")
+                _ => .View(i-6)
+            }
+            cmds.send(move action)
+        }
+        .Today => { s.day = bloodcal.calendar.today(); s.now = s.day; close_panel(mut s) }
+        .Pick(d) => { s.day = d; s.view = 1; close_panel(mut s) }
+        .View(n) => { s.view = n; close_panel(mut s) }
+        .Panel(name) => {
+            s.panel = move name
+            if s.panel == "visibility" { s.choices = calendar_choices() }
+            if s.panel == "outbox" {
+                if data_dir() is .Some(dir) {
+                    if outbox_read(dir) is .Some(box) { s.outbox = move box }
+                    else { s.notice = "Could not read pending changes." }
+                }
+            }
+            if s.panel == "alerts" { s.alerts = recent_reminders() }
+            if s.panel == "tasks" { s.task_lists = load_task_lists() }
+            s.query.set("")
+            if s.panel == "prefs" { s.query.set(s.prefs.quiet); s.zone_input.set(s.prefs.second_zone) }
+            else if s.panel == "commands" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("command")) }
+            else if s.panel != "help" { refresh(mut s) }
+            if s.panel == "search" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("list-panel").child("query")) }
+        }
+        .New => {
+            if s.linked { s.connected = destinations() }
+            s.editor = new_editor(s.day)
+            s.editing = false
+            s.destination = 0
+            s.panel = "edit"
+            cmds.focus(ui.key("window").child("modal").child("position").child("edit-root").child("edit-scroll").child("edit-title"))
+        }
+        .NewTask => {
+            s.task_lists = load_task_lists()
+            if s.linked { s.connected = dav_task_destinations() }
+            s.editor = new_editor(s.day)
+            s.editor.original.task = true
+            if find_task_list(s.task_lists, s.task_filter).is_some() { s.editor.task_list = s.task_filter.clone() }
+            s.editing = false
+            s.destination = 0
+            s.panel = "edit"
+            cmds.focus(ui.key("window").child("modal").child("position").child("edit-root").child("edit-scroll").child("edit-title"))
+        }
+        .ForgetWrite(id) => {
+            if data_dir() is .Some(dir) {
+                if forget_write(dir, id) { s.outbox = outbox_read(dir) ?? Outbox {} }
+                else { s.notice = "Change unavailable or sync in progress." }
+            }
+        }
+        .Visibility(id) => {
+            let next = toggle_calendar(s.prefs, id)
+            if write_prefs(next) { s.prefs = move next }
+            else { s.notice = "Could not save calendar visibility." }
+        }
+        .ConvertZone => convert_editor(mut s)
+        .QueueSave => {
+            if !s.editor.zone.value.trim().is_empty() { convert_editor(mut s); return move cmds }
+            if editor_value(s.editor) is .Some(e) {
+                let dest = if s.destination > 0 && s.destination <= s.connected.len() { s.connected[s.destination-1].id.clone() } else { "" }
+                if enqueue(if e.remote { "update" } else { "create" }, e, dest) {
+                    close_panel(mut s)
+                    s.notice = "Queued for next sync."
+                } else { s.notice = "Could not queue. Check pending changes." }
+            }
+        }
+        .Snooze(i, delay) => {
+            if i < s.alerts.len() && snooze(s.alerts[i].key, delay) { s.alerts = recent_reminders() }
+            else { s.notice = "Reminder unavailable." }
+        }
+        .DismissChange(id) => {
+            if google_dismiss_change(id) { s.changes = google_changes() }
+            else { s.notice = "Could not dismiss this update. Refresh and try again." }
+        }
+        .TaskList(id) => s.editor.task_list = move id
+        .TaskListName(c) => { let _ = s.task_list_edit.apply_change(c) }
+        .CreateTaskList => create_task_list_ui(mut s)
+        .DeleteTaskList => delete_task_list_ui(mut s)
+        .SelectTaskList(id) => s.task_filter = move id
+        .ZoneInput(c) => { let _ = s.zone_input.apply_change(c) }
+        .Resize(i, duration) => preview_resize(mut s, i, duration)
+        .Drop(i, d, hour) => preview_drop(mut s, i, d, hour)
+        .Edit(i) => begin_edit(mut s, i)
+        .Open => { let i = s.selected; begin_edit(mut s, i) }
+        .RemoveSelected => {
+            let i = s.selected
+            begin_edit(mut s, i)
+            if s.panel == "edit" { s.panel = "delete" }
+        }
+        .Step(n) => {
+            let i = s.selected.to_i64() + n
+            if i >= 0 && i < s.events.len().to_i64() {
+                s.selected = i.to_u64()
+                s.day = s.events[s.selected].date
+            } else { s.day = std.time.add_days(s.day, n); refresh(mut s) }
+        }
+        .Following => {
+            let instance = whole_event(s.events[s.selected])
+            s.following = true
+            s.single = false
+            s.editor = edit_event(following_instance(s.local[instance.source], instance.date))
+            s.panel = "edit"
+        }
+        .Scope(single) => {
+            let instance = whole_event(s.events[s.selected])
+            s.single = single
+            if single {
+                s.editor = edit_event(Event { repeat: "", until: "", every: "", days: "", count: "", excluded: "", ..instance.clone() })
+            } else { s.editor = edit_event(s.local[instance.source]) }
+            s.panel = "edit"
+        }
+        .Toggle(i) => toggle_task(mut s, i)
+        .Editor(change) => update_editor(mut s.editor, move change)
+        .Query(change) => { let _ = s.query.apply_change(change) }
+        .Destination(i) => {
+            if i <= s.connected.len() {
+                s.destination = i
+                if i == 0 || !s.connected[i-1].id.starts_with("google:") {
+                    s.editor.notify_guests = false
+                    s.editor.make_meet = false
+                }
+            }
+        }
+        .Save => {
+            if !s.editor.zone.value.trim().is_empty() { convert_editor(mut s); return move cmds }
+            if s.editor.notify_guests && s.panel == "edit" && editor_error(s.editor).is_empty() {
+                s.panel = "notify"
+            } else { save_change(mut s, false) }
+        }
+        .Delete => s.panel = "delete"
+        .Confirm => save_change(mut s, true)
+        .Cancel => {
+            if s.panel == "prefs" {
+                let zone = s.zone_input.value.trim()
+                if !zone.is_empty() && (!dav_zone_name(zone) || dav_zone_offset(zone, 0).is_none()) {
+                    s.notice = "Enter an IANA zone such as Europe/London, or clear the field."
+                    return move cmds
+                }
+                s.prefs.second_zone = zone.clone()
+                s.prefs.quiet = s.query.value.trim().clone()
+                if !write_prefs(s.prefs) { s.notice = "Preferences could not be saved." }
+                close_panel(mut s)
+            }
+            else if s.panel == "rsvp" { s.panel = "details" }
+            else if s.panel == "delete" || s.panel == "notify" { s.panel = "edit" }
+            else if !s.return_panel.is_empty() {
+                let previous = s.return_panel.clone()
+                close_panel(mut s)
+                s.panel = move previous
+                refresh(mut s)
+                if s.panel == "search" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("list-panel").child("query")) }
+            }
+            else { close_panel(mut s) }
+        }
+        .Quick => {
+            s.query.set("")
+            s.panel = "quick"
+            cmds.focus(ui.key("window").child("modal").child("position").child("root").child("quick-entry"))
+        }
+        .Preview => {
+            if quick_event(s.query.value, s.now) is .Some(item) {
+                if s.linked { s.connected = if item.task { dav_task_destinations() } else { destinations() } }
+                s.editor = edit_event(item)
+                s.editing = false
+                s.destination = 0
+                s.panel = "edit"
+            } else { s.notice = "Check the date, time and title." }
+        }
+        .EditLinked => {
+            if s.editor.original.remote && s.editor.original.can_edit { s.panel = "edit" }
+        }
+        .Reply(answer) => {
+            if s.editor.original.can_reply { s.response = move answer; s.panel = "rsvp" }
+        }
+        .SendReply => {
+            if s.panel == "rsvp" && s.editor.original.can_reply {
+                if s.editor.original.id.starts_with("google:") && enqueue(s.response, s.editor.original, "") {
+                    s.fetched = ""
+                    close_panel(mut s)
+                    s.notice = "Response queued."
+                    cmds.send(.SyncCalendars)
+                } else { s.notice = "Could not queue your response. Check pending changes." }
+            }
+        }
+        .Join => {
+            let url = if s.panel == "details" { s.editor.original.meeting.clone() }
+                else if s.panel.is_empty() && s.selected < s.events.len() { s.events[s.selected].meeting.clone() }
+                else { "" }
+            if !safe_meeting_url(url) {
+                s.notice = if s.panel.is_empty() && s.selected >= s.events.len() { "Select a meeting first." }
+                    else { "This event has no usable meeting link." }
+            } else {
+                let cmd = std.sys.command("xdg-open")
+                std.sys.arg(mut cmd, url)
+                std.sys.timeout(mut cmd, 5000000000u64)
+                let opened = try {
+                    let result = std.sys.Process.run(cmd)?
+                    !result.timed_out && (result.status is .Code { code: 0 })
+                } catch { _ => false }
+                if !opened { s.notice = "Could not open the meeting." }
+            }
+        }
+        .Weather => s.notice = weather_report(s.day)
+        .Refresh => {
+            s.fetched = ""
+            if data_dir() is .Some(dir) {
+                s.feeds = subscribed_events(dir)
+                if load_events(std.path.join(dir, "events.json")) is .Some(rows) {
+                    s.local = move rows
+                    refresh(mut s)
+                } else { s.notice = "Could not reload local events." }
+            }
+        }
+        .SyncCalendars => {
+            let token = std.time.wall_ns()
+            if s.sync_started != 0 { s.notice = "Sync already in progress." }
+            else if launch_sync("${token}") {
+                s.sync_started = token
+                s.notice = "Syncing calendars…"
+                cmds.after(std.time.millis(400), .SyncPoll)
+            } else { s.notice = "Could not start sync. Run bloodcal sync in the terminal." }
+        }
+        .SyncPoll => {
+            if data_dir() is .Some(dir) {
+                if sync_result(dir, "${s.sync_started}") is .Some(code) {
+                    s.sync_started = 0
+                    s.outbox = outbox_read(dir) ?? Outbox {}
+                    s.fetched = ""
+                    s.feeds = subscribed_events(dir)
+                    if s.panel.is_empty() || s.panel == "connection" || s.panel == "changes" { refresh(mut s) }
+                    s.notice = match code {
+                        "0" => "Calendars refreshed."
+                        "6" => "A sync is already running. Refresh when it finishes."
+                        _ => "Sync incomplete. Check pending changes and provider status."
+                    }
+                } else if std.time.wall_ns() - s.sync_started > 300000000000 {
+                    s.sync_started = 0
+                    s.notice = "Sync status unavailable. Refresh to check the result."
+                } else { cmds.after(std.time.millis(500), .SyncPoll) }
+            }
+        }
+        .Link => {
+            s.fetched = ""
+            s.linked_rows.clear()
+            s.connected.clear()
+            s.linked = !s.linked
+            s.prefs.connected = s.linked
+            if !write_prefs(s.prefs) { s.notice = "Connection preference could not be saved." }
+            refresh(mut s)
+        }
+        .Tick => { tick(mut s); cmds.after(std.time.millis(30000), .Tick) }
+        .Full => cmds.fullscreen()
+    }
+    if s.panel.is_empty() { s.calendar_day = .None; s.calendar_rows.clear() }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "outbox" { return outbox_cli(args) }
+        if args.len() == 3 && args[0] == "snooze" {
+            let alerts = recent_reminders()
+            let delay = cli_id(args[2])
+            if delay < 1 || delay > 60 { return 2 }
+            for r in alerts {
+                let key = try { std.json.decode<ReminderKey>(r.key)? } catch { _ => continue }
+                if key.id == args[1] && snooze(r.key, delay.to_i64()) { return 0 }
+            }
+            return 4
+        }
+        if args.len() == 2 && args[0] == "--sync-child" { return sync_child(args[1]) }
+        if args.len() == 2 && args[0] == "google" && args[1] == "login" {
+            provide { GoogleSocket } { return google_authorize() }
+        }
+        let events = match startup() {
+            .Exit(code) => return code
+            .Window(items) => move items
+        }
+        let d = bloodcal.calendar.today()
+        let prefs = read_prefs()
+        let state = State { view: prefs.default_view, prefs: prefs.clone(), day: d, now: d, theme: palette(), local: move events, editor: new_editor(d) }
+        state.task_lists = load_task_lists()
+        state.linked = prefs.connected
+        if std.os.args().contains("--quick-add") { state.panel = "quick" }
+        if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
+        refresh(mut state)
+        provide { ui.WindowHost } {
+            let win = ui.Window.open(940.0, 690.0, "BloodCal", .Dark, .Standard {})
+            if !win.is_open() { return 2u8 }
+            defer win.close()
+            let scene = ui.Scene.new<Msg>(940.0, 690.0)
+            ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            win.run_with(mut scene, mut state, 16, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            0u8
+        }
+    }
+}

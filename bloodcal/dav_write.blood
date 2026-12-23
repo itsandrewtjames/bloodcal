@@ -1,0 +1,548 @@
+namespace bloodcal
+
+fn dav_hex(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u64()
+        out.push(hex[(c / 16)..(c / 16 + 1)])
+        out.push(hex[(c % 16)..(c % 16 + 1)])
+    }
+    out
+}
+
+fn dav_id(store: DavStore, item: DavItem) -> str {
+    "dav:${dav_hex(store.url)}:${dav_hex(store.username)}:${dav_hex(item.href)}:${dav_hex(item.etag)}"
+}
+
+fn dav_strong_etag(tag: str) -> bool {
+    if tag.len() < 2 || !tag.starts_with("\"") || !tag.ends_with("\"") || !dav_clean_value(tag) { return false }
+    for i in 1..(tag.len() - 1) {
+        if tag.byte(i) == 34 { return false }
+    }
+    true
+}
+
+pub fn dav_events() -> Vec<Event> needs { std.sys.Fs, std.sys.Env } {
+    let events = Vec.new<Event>()
+    let .Some(dir) = data_dir() else { return events }
+    let .Some(accounts) = dav_accounts(dir) else { return events }
+    for store in accounts {
+        for item in store.items {
+            let row = item.row.clone()
+            row.reminder = dav_alarm(item.raw).reminder
+            if dav_event(row, item.calendar, item.color, dav_id(store, item)) is .Some(event) {
+                for cal in store.calendars {
+                    if cal.url == item.collection || (item.collection.is_empty() && item.href.starts_with(cal.url)) {
+                        event.calendar_key = dav_calendar_id(store, cal)
+                        break
+                    }
+                }
+                events.push(event)
+            }
+        }
+    }
+    events
+}
+
+fn dav_stamp_text(date: std.time.Date, time: str, all_day: bool) -> Option<str> {
+    let day = ics_basic(date)
+    if all_day { return .Some(day) }
+    if !valid_time(time) { return .None }
+    .Some("${day}T${time.replace(":", "")}00")
+}
+
+fn dav_new_ics(e: Event, uid: str) -> Option<str> {
+    if e.title.trim().is_empty() || !valid_series(e) || !e.guests.is_empty() { return .None }
+    let .Some(start) = dav_stamp_text(e.date, e.time, e.all_day) else { return .None }
+    let lines = Vec.new<str>()
+    lines.push("BEGIN:VCALENDAR")
+    lines.push("VERSION:2.0")
+    lines.push("PRODID:-//BloodCal//Calendar//EN")
+    lines.push(if e.task { "BEGIN:VTODO" } else { "BEGIN:VEVENT" })
+    lines.push("UID:${ics_escape(uid)}")
+    lines.push("DTSTAMP:19700101T000000Z")
+    lines.push("SUMMARY:${ics_escape(e.title)}")
+    let suffix = if e.all_day { ";VALUE=DATE" } else { "" }
+    if e.task {
+        lines.push("DUE${suffix}:${start}")
+        lines.push(if e.done { "STATUS:COMPLETED" } else { "STATUS:NEEDS-ACTION" })
+    } else {
+        lines.push("DTSTART${suffix}:${start}")
+        let end_date = e.date
+        if !e.end_date.is_empty() {
+            let d = try { std.time.parse_date(e.end_date)? } catch { _ => return .None }
+            if std.time.days_from_civil(d) < std.time.days_from_civil(e.date) { return .None }
+            end_date = d
+        }
+        if e.all_day {
+            lines.push("DTEND;VALUE=DATE:${ics_basic(std.time.add_days(end_date, 1))}")
+        } else if !e.end_time.is_empty() {
+            let .Some(end) = dav_stamp_text(end_date, e.end_time, false) else { return .None }
+            if end <= start { return .None }
+            lines.push("DTEND:${end}")
+        }
+    }
+    if !e.location.is_empty() { lines.push("LOCATION:${ics_escape(e.location)}") }
+    if !e.notes.is_empty() { lines.push("DESCRIPTION:${ics_escape(e.notes)}") }
+    if !e.repeat.is_empty() {
+        let freq = match e.repeat {
+            "daily" => "DAILY", "weekly" | "weekdays" => "WEEKLY", "monthly" => "MONTHLY", "yearly" => "YEARLY", _ => return .None,
+        }
+        let until = ""
+        if !e.until.is_empty() {
+            let d = try { std.time.parse_date(e.until)? } catch { _ => return .None }
+            until = if e.all_day { ";UNTIL=${ics_basic(d)}" } else { ";UNTIL=${ics_basic(d)}T${e.time.replace(":", "")}00" }
+        }
+        let extra = ""
+        if !e.every.is_empty() { extra.push(";INTERVAL=${e.every}") }
+        if !e.count.is_empty() { extra.push(";COUNT=${e.count}") }
+        if e.repeat == "weekdays" { extra.push(";BYDAY=MO,TU,WE,TH,FR") }
+        else if !e.days.is_empty() { extra.push(";BYDAY=${e.days}") }
+        lines.push("RRULE:FREQ=${freq}${extra}${until}")
+    }
+    if !e.reminder.is_empty() {
+        let .Some(trigger) = dav_alarm_trigger(e.reminder) else { return .None }
+        lines.push("BEGIN:VALARM")
+        lines.push("ACTION:DISPLAY")
+        lines.push("DESCRIPTION:${ics_escape(e.title)}")
+        lines.push(trigger.clone())
+        lines.push("END:VALARM")
+    }
+    lines.push(if e.task { "END:VTODO" } else { "END:VEVENT" })
+    lines.push("END:VCALENDAR")
+    let folded = Vec.new<str>()
+    for line in lines { folded.push(ics_fold(line)) }
+    .Some("${std.text.join(folded, "\r\n")}\r\n")
+}
+
+fn dav_local_instant(date: std.time.Date, time: str) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    if !valid_time(time) { return .None }
+    let wall = "${std.time.format_date(date)}T${time}:00Z"
+    let target = try { std.time.parse_rfc3339(wall)? } catch { _ => return .None }
+    let candidate = target
+    for i in 0..3 {
+        let local = try { std.time.local(candidate)? } catch { _ => return .None }
+        let local_wall = "${std.time.format_date(local.date)}T${std.time.format_civil(local, "%H:%M:%S")}Z"
+        let observed = try { std.time.parse_rfc3339(local_wall)? } catch { _ => return .None }
+        if observed.ns == target.ns { return .Some(candidate) }
+        candidate = std.time.Timestamp { ns: candidate.ns + (target.ns - observed.ns) }
+    }
+    .None
+}
+
+fn dav_utc_stamp(date: std.time.Date, time: str) -> Option<str> needs { std.sys.Clock } {
+    let .Some(instant) = dav_local_instant(date, time) else { return .None }
+    .Some(std.time.format_civil(std.time.utc(instant), "%Y%m%dT%H%M%SZ"))
+}
+
+fn dav_existing_stamp(line: str, date: std.time.Date, time: str, all_day: bool) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let value = dav_value(line)
+    if value.is_empty() { return .None }
+    let key = dav_key(line)
+    let prefix_end = line.len() - value.len() - 1
+    let prefix = line[0..prefix_end].clone()
+    if (value.len() == 8) != all_day { return .None }
+    if value.ends_with("Z") {
+        let .Some(stamp) = dav_utc_stamp(date, time) else { return .None }
+        return .Some("${prefix}:${stamp}")
+    }
+    let zone = dav_tzid(line)
+    if !zone.is_empty() && !all_day {
+        let .Some(instant) = dav_local_instant(date, time) else { return .None }
+        let .Some(stamp) = dav_zone_wall(instant, zone) else { return .None }
+        return .Some("${prefix}:${stamp}")
+    }
+    let .Some(stamp) = dav_stamp_text(date, time, all_day) else { return .None }
+    .Some("${prefix}:${stamp}")
+}
+
+fn dav_rewrite(item: DavItem, e: Event) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if !item.row.editable || e.task != item.row.task || e.all_day != item.row.all_day { return .None }
+    if e.repeat != item.row.repeat || e.every != item.row.every || e.days != item.row.days ||
+        e.count != item.row.count || e.until != item.row.until { return .None }
+    if !e.repeat.is_empty() && (!e.task || std.time.format_date(e.date) != item.row.date || e.time != item.row.time) { return .None }
+    let alarm = dav_alarm(item.raw)
+    let change_alarm = e.reminder != alarm.reminder
+    if change_alarm && !alarm.supported { return .None }
+    let trigger = if change_alarm && !e.reminder.is_empty() {
+        let .Some(value) = dav_alarm_trigger(e.reminder) else { return .None }
+        value
+    } else { "" }
+    let in_alarm = false
+    let old = item.row
+    let lines = Vec.new<str>()
+    let inside = false
+    let depth = 0u64
+    let changed_start = std.time.format_date(e.date) != old.date || e.time != old.time
+    let changed_end = e.end_time != old.end_time || e.end_date != old.end_date || changed_start
+    let end_date = e.date
+    if !e.end_date.is_empty() {
+        end_date = try { std.time.parse_date(e.end_date)? } catch { _ => return .None }
+    }
+    let seen_location = false
+    let seen_notes = false
+    let seen_status = false
+    let seen_start = false
+    let seen_end = false
+    for line in dav_unfold(item.raw).lines() {
+        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" {
+            if inside { return .None }
+            inside = true
+            depth = 1
+            lines.push(line.clone())
+            continue
+        }
+        if inside && line == "BEGIN:VALARM" && depth == 1 {
+            in_alarm = true
+            depth += 1
+            if !change_alarm || !trigger.is_empty() { lines.push(line.clone()) }
+            continue
+        }
+        if in_alarm {
+            if line == "END:VALARM" {
+                in_alarm = false
+                depth -= 1
+                if !change_alarm || !trigger.is_empty() { lines.push(line.clone()) }
+            } else if !change_alarm || !trigger.is_empty() {
+                if change_alarm && dav_key(line) == "TRIGGER" { lines.push(trigger.clone()) }
+                else { lines.push(line.clone()) }
+            }
+            continue
+        }
+        if inside && depth == 1 && (line == "END:VEVENT" || line == "END:VTODO") {
+            if !seen_location && !e.location.is_empty() { lines.push("LOCATION:${ics_escape(e.location)}") }
+            if !seen_notes && !e.notes.is_empty() { lines.push("DESCRIPTION:${ics_escape(e.notes)}") }
+            if !e.task && !seen_end {
+                if e.all_day { lines.push("DTEND;VALUE=DATE:${ics_basic(std.time.add_days(end_date, 1))}") }
+                else if !e.end_time.is_empty() {
+                    let .Some(end) = dav_stamp_text(end_date, e.end_time, false) else { return .None }
+                    lines.push("DTEND:${end}")
+                }
+            }
+            if e.task && !seen_status { lines.push(if e.done { "STATUS:COMPLETED" } else { "STATUS:NEEDS-ACTION" }) }
+            if change_alarm && alarm.count == 0 && !trigger.is_empty() {
+                lines.push("BEGIN:VALARM")
+                lines.push("ACTION:DISPLAY")
+                lines.push("DESCRIPTION:${ics_escape(e.title)}")
+                lines.push(trigger.clone())
+                lines.push("END:VALARM")
+            }
+            inside = false
+            depth = 0
+            lines.push(line.clone())
+            continue
+        }
+        if inside && line.starts_with("BEGIN:") { depth += 1 }
+        else if inside && line.starts_with("END:") && depth > 1 { depth -= 1 }
+        if !inside || depth != 1 { lines.push(line.clone()); continue }
+        let key = dav_key(line)
+        if key == "SUMMARY" { lines.push("SUMMARY:${ics_escape(e.title)}"); continue }
+        if key == "LOCATION" {
+            seen_location = true
+            if !e.location.is_empty() { lines.push("LOCATION:${ics_escape(e.location)}") }
+            continue
+        }
+        if key == "DESCRIPTION" {
+            seen_notes = true
+            if !e.notes.is_empty() { lines.push("DESCRIPTION:${ics_escape(e.notes)}") }
+            continue
+        }
+        if key == "STATUS" && e.task {
+            seen_status = true
+            lines.push(if e.done { "STATUS:COMPLETED" } else { "STATUS:NEEDS-ACTION" })
+            continue
+        }
+        if key == "DTSTART" {
+            seen_start = true
+            if changed_start {
+                let .Some(value) = dav_existing_stamp(line, e.date, e.time, e.all_day) else { return .None }
+                lines.push(value)
+            } else { lines.push(line.clone()) }
+            continue
+        }
+        if key == "DUE" && e.task && !seen_start {
+            if changed_start {
+                let .Some(value) = dav_existing_stamp(line, e.date, e.time, e.all_day) else { return .None }
+                lines.push(value)
+            } else { lines.push(line.clone()) }
+            continue
+        }
+        if key == "DTEND" || (key == "DUE" && e.task) {
+            seen_end = true
+            if changed_end && !e.all_day && e.end_time.is_empty() && !e.task { continue }
+            if changed_end {
+                let date = if e.all_day && !e.task { std.time.add_days(end_date, 1) } else { end_date }
+                let .Some(value) = dav_existing_stamp(line, date, e.end_time, e.all_day) else { return .None }
+                lines.push(value)
+            } else { lines.push(line.clone()) }
+            continue
+        }
+        lines.push(line.clone())
+    }
+    if inside || e.title.trim().is_empty() { return .None }
+    let folded = Vec.new<str>()
+    for line in lines { if !line.is_empty() { folded.push(ics_fold(line)) } }
+    .Some("${std.text.join(folded, "\r\n")}\r\n")
+}
+
+fn dav_advance_task(item: DavItem, e: Event) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let row = item.row
+    let .Some(f) = dav_fields(item.raw) else { return .None }
+    if !row.editable || !row.task || row.done || !e.done || !dav_task_rule_supported(f.rule) ||
+        std.time.format_date(e.date) != row.date || e.time != row.time || e.all_day != row.all_day ||
+        e.end_time != row.end_time || e.end_date != row.end_date || e.title != row.title ||
+        e.location != row.location || e.notes != row.notes || e.repeat != row.repeat ||
+        e.every != row.every || e.days != row.days || e.count != row.count || e.until != row.until ||
+        e.reminder != dav_alarm(item.raw).reminder { return .None }
+    let anchor = if f.start.is_empty() { f.due.clone() } else { f.start.clone() }
+    let stamp = dav_value(anchor)
+    if stamp.len() < 8 || !stamp.is_char_boundary(8) { return .None }
+    let .Some(date) = ics_date(stamp[0..8]) else { return .None }
+    let freq = ""
+    let interval = 1i64
+    let count = 0u64
+    let until = ""
+    for part in f.rule.split(";") {
+        let fields = part.split("=")
+        if fields[0] == "FREQ" { freq = fields[1].clone() }
+        else if fields[0] == "INTERVAL" { interval = (try { std.num.parse_u64(fields[1])? } catch { _ => return .None }).to_i64() }
+        else if fields[0] == "COUNT" { count = try { std.num.parse_u64(fields[1])? } catch { _ => return .None } }
+        else if fields[0] == "UNTIL" { until = fields[1].clone() }
+    }
+    let next = date
+    if freq == "DAILY" { next = std.time.add_days(date, interval) }
+    else if freq == "WEEKLY" { next = std.time.add_days(date, interval * 7) }
+    else {
+        let step = if freq == "MONTHLY" { interval } else { interval * 12 }
+        let offset = step
+        let found = false
+        for attempt in 0..4800 {
+            let candidate = std.time.add_months(date, offset)
+            if candidate.year > 9999 { return .None }
+            if candidate.day == date.day { next = candidate; found = true; break }
+            offset += step
+        }
+        if !found { return .None }
+    }
+    if next.year > 9999 { return .None }
+    let next_basic = ics_basic(next)
+    let finished = count == 1 || (!until.is_empty() && (until.len() < 8 || next_basic > until[0..8]))
+    let delta = std.time.days_from_civil(next) - std.time.days_from_civil(date)
+    let lines = Vec.new<str>()
+    let inside = false
+    let depth = 0u64
+    let status = false
+    for line in dav_unfold(item.raw).lines() {
+        if line == "BEGIN:VTODO" { inside = true; depth = 1; lines.push(line.clone()); continue }
+        if inside && depth == 1 && line == "END:VTODO" {
+            if !status { lines.push(if finished { "STATUS:COMPLETED" } else { "STATUS:NEEDS-ACTION" }) }
+            inside = false
+            lines.push(line.clone())
+            continue
+        }
+        if inside && line.starts_with("BEGIN:") { depth += 1 }
+        else if inside && line.starts_with("END:") && depth > 1 { depth -= 1 }
+        if !inside || depth != 1 { lines.push(line.clone()); continue }
+        let key = dav_key(line)
+        if key == "STATUS" {
+            status = true
+            lines.push(if finished { "STATUS:COMPLETED" } else { "STATUS:NEEDS-ACTION" })
+        } else if !finished && (key == "DTSTART" || key == "DUE") {
+            let value = dav_value(line)
+            if value.len() < 8 || !value.is_char_boundary(8) { return .None }
+            let .Some(day) = ics_date(value[0..8]) else { return .None }
+            let prefix = line[0..(line.len() - value.len())]
+            lines.push("${prefix}${ics_basic(std.time.add_days(day, delta))}${value[8..value.len()]}")
+        } else if !finished && key == "RRULE" && count > 1 {
+            let parts = Vec.new<str>()
+            for part in f.rule.split(";") {
+                parts.push(if part.starts_with("COUNT=") { "COUNT=${count - 1}" } else { part.clone() })
+            }
+            lines.push("RRULE:${std.text.join(parts, ";")}")
+        } else if !finished && key == "COMPLETED" { continue }
+        else if !finished && key == "PERCENT-COMPLETE" { lines.push("PERCENT-COMPLETE:0") }
+        else { lines.push(line.clone()) }
+    }
+    if inside { return .None }
+    let folded = Vec.new<str>()
+    for line in lines { if !line.is_empty() { folded.push(ics_fold(line)) } }
+    .Some("${std.text.join(folded, "\r\n")}\r\n")
+}
+
+fn dav_calendar_id(store: DavStore, cal: DavCalendar) -> str {
+    "dav:calendar:${dav_hex(store.url)}:${dav_hex(store.username)}:${dav_hex(cal.url)}"
+}
+
+pub fn dav_task_destinations() -> Vec<Destination> needs { std.sys.Fs, std.sys.Env } {
+    let result = Vec.new<Destination>()
+    let .Some(dir) = data_dir() else { return result }
+    let .Some(accounts) = dav_accounts(dir) else { return result }
+    for store in accounts {
+    for cal in store.calendars {
+        if cal.writable && cal.tasks { result.push(Destination { id: dav_calendar_id(store, cal), summary: cal.name.clone() }) }
+    }
+    }
+    result
+}
+
+pub fn dav_destinations() -> Vec<Destination> needs { std.sys.Fs, std.sys.Env } {
+    let result = Vec.new<Destination>()
+    let .Some(dir) = data_dir() else { return result }
+    let .Some(accounts) = dav_accounts(dir) else { return result }
+    for store in accounts {
+    for cal in store.calendars {
+        if cal.writable && cal.events { result.push(Destination { id: dav_calendar_id(store, cal), summary: cal.name.clone() }) }
+    }
+    }
+    result
+}
+
+fn dav_target(store: DavStore, e: Event) -> Option<DavCalendar> {
+    let target: Option<DavCalendar> = .None
+    for cal in store.calendars {
+        if !cal.writable || (if e.task { !cal.tasks } else { !cal.events }) { continue }
+        if e.id.starts_with("dav:calendar:") {
+            if e.id == dav_calendar_id(store, cal) { return .Some(cal.clone()) }
+            continue
+        }
+        if !e.calendar.is_empty() && e.calendar != cal.name { continue }
+        if target.is_some() { if !e.calendar.is_empty() { return .None }; continue }
+        target = .Some(cal.clone())
+    }
+    target
+}
+
+fn dav_write_locked(dir: str, action: str, e: Event) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(accounts) = dav_accounts(dir) else { return false }
+    let index: Option<u64> = .None
+    let target = ""
+    let condition = ""
+    let body = ""
+    let method = ""
+    if action == "create" {
+        for i in 0..accounts.len() {
+            let store = accounts[i].clone()
+            let .Some(cal) = dav_target(store, e) else { continue }
+            if index.is_some() {
+                if !e.id.is_empty() || !e.calendar.is_empty() { return false }
+                continue
+            }
+            index = .Some(i)
+            target = "${cal.url}bloodcal-${std.time.wall_ns()}.ics"
+            if !cal.url.ends_with("/") { return false }
+        }
+        let .Some(i) = index else { return false }
+        let uid = "bloodcal-${std.time.wall_ns()}@bloodcal"
+        let .Some(raw) = dav_new_ics(e, uid) else { return false }
+        condition = "If-None-Match: *"
+        body = raw
+        method = "PUT"
+    } else if action == "update" || action == "delete" {
+        let found: Option<DavItem> = .None
+        for i in 0..accounts.len() {
+            let store = accounts[i].clone()
+            for item in store.items {
+                if dav_id(store, item) == e.id {
+                    if index.is_some() { return false }
+                    index = .Some(i)
+                    found = .Some(item.clone())
+                }
+            }
+        }
+        let .Some(item) = found else { return false }
+        if !item.row.editable || !dav_strong_etag(item.etag) { return false }
+        target = item.href.clone()
+        condition = "If-Match: ${item.etag}"
+        if action == "update" {
+            body = if item.row.task && !item.row.done && e.done && !item.row.repeat.is_empty() {
+                dav_advance_task(item, e) ?? ""
+            } else { dav_rewrite(item, e) ?? "" }
+            if body.is_empty() { return false }
+            method = "PUT"
+        } else { method = "DELETE" }
+    } else { return false }
+    let .Some(i) = index else { return false }
+    let store = accounts[i].clone()
+    let .Some(auth) = dav_auth(dir, store) else { return false }
+    let .Some(result) = dav_http(dir, store.provider, auth, target, method, "", body, condition) else { return false }
+    if result.status != "200" && result.status != "201" && result.status != "204" { return false }
+    let remaining = Vec.new<DavItem>()
+    for item in store.items { if item.href != target { remaining.push(item.clone()) } }
+    store.items = remaining
+    accounts[i] = store.clone()
+    let _ = dav_save_accounts(dir, accounts)
+    if dav_refresh(dir, store, auth) is .Some(fresh) {
+        accounts[i] = fresh
+        let _ = dav_save_accounts(dir, accounts)
+    }
+    true
+}
+
+pub fn dav_write(action: str, e: Event) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(dir) = data_dir() else { return false }
+    let fd = try { std.sys.Fs.open(dav_path(dir, "sync.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return false }
+    dav_write_locked(dir, action, e)
+}
+
+test "CalDAV writes preserve unknown properties and reject stale identities" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20261222T090000\r\nDTEND:20261222T100000\r\nSUMMARY:Old\r\nX-OTHER:keep\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let .Some(row) = dav_row(raw, true) else { assert false; return }
+        let item = DavItem { href: "https://example.test/a.ics", etag: "\"one\"", calendar: "Work", raw, row }
+        let d = std.time.parse_date("2026-12-22")?
+        let .Some(changed) = dav_rewrite(item, Event { date: d, title: "New, name", time: "09:00", end_time: "10:00", end_date: "2026-12-22" }) else { assert false; return }
+        assert changed.contains("SUMMARY:New\\, name")
+        assert changed.contains("X-OTHER:keep")
+        let store = DavStore { provider: "caldav", url: "https://example.test/", username: "user", calendars: [], items: [] }
+        assert dav_id(store, item) != dav_id(store, DavItem { href: item.href, etag: "\"two\"", calendar: item.calendar, raw: item.raw, row: item.row })
+    }
+}
+
+test "CalDAV writes and edits alarms without changing unsupported alarms" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let date = std.time.parse_date("2026-12-22")?
+        let event = Event { date, title: "Meeting", time: "09:00", reminder: "15" }
+        let .Some(raw) = dav_new_ics(event, "test") else { assert false; return }
+        assert raw.contains("TRIGGER:-PT15M")
+        let .Some(row) = dav_row(raw, true) else { assert false; return }
+        let item = DavItem { href: "https://example.test/a.ics", etag: "\"one\"", calendar: "Work", raw, row }
+        let changed = event.clone()
+        changed.reminder = "30"
+        let .Some(updated) = dav_rewrite(item, changed) else { assert false; return }
+        assert updated.contains("TRIGGER:-PT30M")
+        changed.reminder = ""
+        let .Some(removed) = dav_rewrite(item, changed) else { assert false; return }
+        assert !removed.contains("BEGIN:VALARM")
+        assert !dav_strong_etag("W/\"one\"")
+        assert !dav_strong_etag("*")
+    }
+}
+
+test "CalDAV advances a recurring task and completes its final occurrence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let raw = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VTODO\nUID:task\nDUE;VALUE=DATE:20261222\nSUMMARY:Review\nRRULE:FREQ=DAILY;COUNT=2\nSTATUS:NEEDS-ACTION\nPERCENT-COMPLETE:0\nX-OTHER:keep\nEND:VTODO\nEND:VCALENDAR"
+        let .Some(row) = dav_row(raw, true) else { assert false; return }
+        assert row.editable && row.task
+        let item = DavItem { href: "https://example.test/task.ics", etag: "\"one\"", calendar: "Work", raw, row: row.clone() }
+        let .Some(event) = dav_event(row.clone(), "Work", "", "dav:test") else { assert false; return }
+        event.done = true
+        let .Some(next) = dav_advance_task(item, event) else { assert false; return }
+        assert next.contains("DUE;VALUE=DATE:20261223")
+        assert next.contains("RRULE:FREQ=DAILY;COUNT=1")
+        assert next.contains("STATUS:NEEDS-ACTION")
+        assert next.contains("X-OTHER:keep")
+        let .Some(last_row) = dav_row(next, true) else { assert false; return }
+        let last_item = DavItem { href: item.href, etag: "\"two\"", calendar: "Work", raw: next, row: last_row.clone() }
+        let .Some(last) = dav_event(last_row.clone(), "Work", "", "dav:test") else { assert false; return }
+        last.done = true
+        let .Some(completed) = dav_advance_task(last_item, last) else { assert false; return }
+        assert completed.contains("STATUS:COMPLETED")
+        assert completed.contains("DUE;VALUE=DATE:20261223")
+        assert !dav_task_rule_supported("FREQ=WEEKLY;BYDAY=MO,WE")
+    }
+}

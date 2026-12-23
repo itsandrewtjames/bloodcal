@@ -1,0 +1,450 @@
+namespace bloodcal
+
+pub struct Event {
+    date: std.time.Date, title: str, time: str
+    end_time: str = ""
+    end_date: str = ""
+    guests: str = ""
+    every: str = ""
+    days: str = ""
+    count: str = ""
+    all_day: bool = false
+    calendar_key: str = ""
+    calendar: str = ""
+    color: str = ""
+    id: str = ""
+    location: str = ""
+    notes: str = ""
+    repeat: str = ""
+    until: str = ""
+    reminder: str = ""
+    task: bool = false
+    task_list: str = ""
+    undated: bool = false
+    done: bool = false
+    excluded: str = ""
+    local_id: u64 = 0
+    source: u64 = 0
+    segment_start: str = ""
+    remote: bool = false
+    read_only: bool = false
+    notify_guests: bool = false
+    make_meet: bool = false
+    can_reply: bool = false
+    pending_reply: bool = false
+    can_edit: bool = false
+    meeting: str = ""
+}
+
+@derive(std.Json)
+struct StoredEvent {
+    date: str, title: str, time: str
+    end_time: str = ""
+    end_date: str = ""
+    guests: str = ""
+    every: str = ""
+    days: str = ""
+    count: str = ""
+    all_day: bool = false
+    calendar: str = ""
+    color: str = ""
+    id: str = ""
+    location: str = ""
+    notes: str = ""
+    repeat: str = ""
+    until: str = ""
+    reminder: str = ""
+    task: bool = false
+    task_list: str = ""
+    undated: bool = false
+    done: bool = false
+    excluded: str = ""
+    local_id: u64 = 0
+}
+
+@derive(std.Json)
+struct StoredEvents { events: Vec<StoredEvent>, next_id: u64 = 0, task_lists: Vec<TaskList> = [], next_list_id: u64 = 1 }
+
+fn data_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
+        if x.starts_with("/") { return .Some(std.path.join(x, "bloodcal")) }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if home.starts_with("/") { return .Some(std.path.join(home, ".local/share/bloodcal")) }
+    }
+    .None
+}
+
+fn valid_time(t: str) -> bool {
+    if t.len() != 5 { return false }
+    if t.byte(2) != 58 { return false }
+    for i in 0..5 {
+        if i != 2 && (t.byte(i) < 48 || t.byte(i) > 57) { return false }
+    }
+    let hour = (t.byte(0) - 48).to_u64() * 10 + (t.byte(1) - 48).to_u64()
+    let minute = (t.byte(3) - 48).to_u64() * 10 + (t.byte(4) - 48).to_u64()
+    hour < 24 && minute < 60
+}
+
+fn parse_event(date: str, title: str, time: str) -> Option<Event> {
+    if title.trim().is_empty() || !valid_time(time) { return .None }
+    let d = try { std.time.parse_date(date)? } catch { Malformed { .. } => return .None }
+    .Some(Event { date: d, title: title.clone(), time: time.clone() })
+}
+
+const LOCAL_ID_LIMIT: u64 = 9007199254740991
+
+fn read_stored(path: str) -> Option<StoredEvents> needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = try {
+        if !std.sys.Fs.exists(path)? { return .Some(StoredEvents { events: [], next_id: 1 }) }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => { std.sys.Stdio.eprintln("Could not read event storage."); return .None }
+    }
+    let stored = try { std.json.decode<StoredEvents>(raw)? } catch {
+        _ => { std.sys.Stdio.eprintln("Invalid event storage. Changes were not saved."); return .None }
+    }
+    if stored.next_id > LOCAL_ID_LIMIT { return .None }
+    let next = if stored.next_id == 0 { 1u64 } else { stored.next_id }
+    let used = Set.new<u64>()
+    for row in stored.events {
+        if row.id.starts_with("omacal:") { return .None }
+        if row.local_id == 0 { continue }
+        if row.local_id >= LOCAL_ID_LIMIT || used.contains(row.local_id) { return .None }
+        used.insert(row.local_id)
+        if row.local_id >= next { next = row.local_id + 1 }
+    }
+    for i in 0..stored.events.len() {
+        if stored.events[i].local_id == 0 {
+            if next >= LOCAL_ID_LIMIT { return .None }
+            stored.events[i].local_id = next
+            next += 1
+        }
+    }
+    stored.next_id = next
+    .Some(stored)
+}
+
+fn event_from_storage(row: StoredEvent) -> Option<Event> {
+    let .Some(event) = parse_event(row.date, row.title, row.time) else {
+        return .None
+    }
+    event.end_date = row.end_date.clone()
+    event.guests = row.guests.clone()
+    event.every = row.every.clone()
+    event.days = row.days.clone()
+    event.count = row.count.clone()
+    event.end_time = row.end_time.clone()
+    event.all_day = row.all_day
+    event.calendar = row.calendar.clone()
+    event.color = row.color.clone()
+    event.id = row.id.clone()
+    event.location = row.location.clone()
+    event.notes = row.notes.clone()
+    event.repeat = row.repeat.clone()
+    event.until = row.until.clone()
+    event.reminder = row.reminder.clone()
+    event.task_list = row.task_list.clone()
+    event.undated = row.undated
+    event.task = row.task
+    event.done = row.done
+    event.excluded = row.excluded.clone()
+    event.local_id = row.local_id
+    .Some(event)
+}
+
+fn load_events(path: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(stored) = read_stored(path) else { return .None }
+    let events = Vec.new<Event>()
+    for row in stored.events {
+        let .Some(event) = event_from_storage(row) else {
+            std.sys.Stdio.eprintln("Invalid event in storage. Changes were not saved.")
+            return .None
+        }
+        event.source = events.len()
+        events.push(event)
+    }
+    .Some(events)
+}
+
+fn stored_rows(events: Vec<Event>) -> Vec<StoredEvent> {
+    let rows = Vec.new<StoredEvent>()
+    for event in events {
+        rows.push(StoredEvent { date: std.time.format_date(event.date), title: event.title.clone(), time: event.time.clone(),
+            end_date: event.end_date.clone(),
+            guests: event.guests.clone(),
+            every: event.every.clone(),
+            days: event.days.clone(),
+            count: event.count.clone(),
+            end_time: event.end_time.clone(),
+            all_day: event.all_day,
+            calendar: event.calendar.clone(),
+            color: event.color.clone(),
+            id: event.id.clone(),
+            location: event.location.clone(),
+            notes: event.notes.clone(),
+            repeat: event.repeat.clone(),
+            until: event.until.clone(),
+            reminder: event.reminder.clone(),
+            task_list: event.task_list.clone(), undated: event.undated,
+            task: event.task,
+            done: event.done,
+            excluded: event.excluded.clone(), local_id: event.local_id })
+    }
+    rows
+}
+
+fn encode_events(events: Vec<Event>) -> str {
+    std.json.encode(StoredEvents { events: stored_rows(events), next_id: 0 })
+}
+
+fn next_local_id() -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = data_dir() else { return .None }
+    let .Some(stored) = read_stored(std.path.join(dir, "events.json")) else { return .None }
+    if stored.next_id >= LOCAL_ID_LIMIT { return .None }
+    .Some(stored.next_id)
+}
+
+fn save_events(path: str, events: Vec<Event>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(previous) = read_stored(path) else { return false }
+    let existing = Set.new<u64>()
+    for row in previous.events { existing.insert(row.local_id) }
+    let seen = Set.new<u64>()
+    let next = previous.next_id
+    let prepared = events.clone()
+    for i in 0..prepared.len() {
+        if prepared[i].read_only || prepared[i].remote || prepared[i].id.starts_with("omacal:") { return false }
+        if prepared[i].task && !prepared[i].task_list.is_empty() {
+            let found = false
+            for item in previous.task_lists { if item.id == prepared[i].task_list { found = true; break } }
+            if !found { return false }
+        }
+        let id = prepared[i].local_id
+        if id == 0 { continue }
+        if id >= LOCAL_ID_LIMIT || seen.contains(id) { return false }
+        if !existing.contains(id) {
+            if id < next { return false }
+            next = id + 1
+        }
+        seen.insert(id)
+    }
+    for i in 0..prepared.len() {
+        if prepared[i].local_id == 0 {
+            if next >= LOCAL_ID_LIMIT { return false }
+            prepared[i].local_id = next
+            next += 1
+        }
+    }
+    let json = std.json.encode(StoredEvents { events: stored_rows(prepared), next_id: next, task_lists: previous.task_lists, next_list_id: previous.next_list_id })
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("Could not save event storage.") }
+    ok
+}
+
+fn output(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(line))?; true } catch { _ => false }
+}
+
+fn list_events(events: Vec<Event>) needs { std.sys.Stdio } {
+    for i in 0..events.len() {
+        let e = events[i]
+        output("${e.local_id}. ${std.time.format_date(e.date)} ${e.time} ${e.title}\n")
+    }
+}
+
+fn ensure_data_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = try { std.path.parent(dir)? } catch { NotFound {} => return false }
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        true
+    } catch { _ => false }
+    if ok { return true }
+    // Another process may have created the directory after the existence check.
+    try { std.sys.Fs.exists(dir)? } catch { _ => false }
+}
+
+fn mutate_events(dir: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(dir, "events.json")
+    let lockpath = std.path.join(dir, "events.lock")
+    if !ensure_data_dir(dir) { std.sys.Stdio.eprintln("Could not create event storage directory."); return false }
+    let fd = try {
+        std.sys.Fs.open(lockpath, .ReadWriteCreateNoFollow)?
+    } catch { _ => { std.sys.Stdio.eprintln("Could not open event storage."); return false } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { std.sys.Stdio.eprintln("Could not lock event storage."); return false }
+    let .Some(events) = load_events(path) else { return false }
+    if args[0] == "add" {
+        if args.len() < 4 { std.sys.Stdio.eprintln("Usage: add YYYY-MM-DD HH:MM TITLE"); return false }
+        let words = Vec.new<str>()
+        for i in 3..args.len() { words.push(args[i].clone()) }
+        let title = std.text.join(words, " ")
+        let .Some(event) = parse_event(args[1], title, args[2]) else {
+            std.sys.Stdio.eprintln("Invalid date, time, or title.")
+            return false
+        }
+        events.push(event)
+    } else {
+        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: remove INDEX"); return false }
+        let idx = try { std.num.parse_u64(args[1])? } catch { _ => 0 }
+        let kept = Vec.new<Event>()
+        let found = false
+        for e in events {
+            if e.local_id == idx { found = true } else { kept.push(e.clone()) }
+        }
+        if !found { std.sys.Stdio.eprintln("Invalid event ID."); return false }
+        return save_events(path, kept)
+    }
+    save_events(path, events)
+}
+
+enum Launch { Window(Vec<Event>), Exit(u8) }
+
+fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    let .Some(dir) = data_dir() else {
+        std.sys.Stdio.eprintln("Set HOME or an absolute XDG_DATA_HOME to use event storage.")
+        return .Exit(1)
+    }
+    if args.is_empty() || (args.len() == 1 && args[0] == "--quick-add") || (args[0] == "list" && args.len() == 1) {
+        let .Some(events) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
+        if args.is_empty() || args[0] == "--quick-add" {
+            return .Window(move events)
+        }
+        list_events(events)
+        return .Exit(0)
+    }
+    if args[0] == "migrate" { return .Exit(migrate_cli(args, dir)) }
+    if args[0] == "widget" { return .Exit(widget_cli(args, dir)) }
+    if args[0] == "google" { return .Exit(google_cli(args)) }
+    if args[0] == "dav" { return .Exit(dav_cli(args)) }
+    if args[0] == "sync" && args.len() == 1 { return .Exit(locked_sync(dir)) }
+    if args[0] == "remind" && args.len() == 1 { return .Exit(remind_once(dir)) }
+    if args[0] == "weather" { return .Exit(weather_cli(args, dir)) }
+    if args[0] == "subscriptions" || args[0] == "subscribe" || args[0] == "unsubscribe" || args[0] == "sync" {
+        return .Exit(subscription_command(args, dir))
+    }
+    if args[0] == "export" && args.len() == 1 {
+        let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
+        output(encode_ics(rows))
+        return .Exit(0)
+    }
+    if args[0] == "import" && args.len() == 2 {
+        let input = try { std.sys.Fs.read_text(args[1])? } catch { _ => { std.sys.Stdio.eprintln("Cannot read calendar file."); return .Exit(1) } }
+        let .Some(items) = decode_external_ics(input) else {
+            std.sys.Stdio.eprintln("Unsupported or malformed iCalendar file. Nothing imported.")
+            return .Exit(1)
+        }
+        let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
+        let next = rows.clone()
+        for e in items {
+            if e.id.starts_with("omacal:") {
+                std.sys.Stdio.eprintln("Reserved ID in import. Nothing imported.")
+                return .Exit(1)
+            }
+            let duplicate = false
+            for old in next {
+                if (!e.id.is_empty() && old.id == e.id) || (e.id.is_empty() && e.time == old.time && day_no(e.date) == day_no(old.date) && e.title == old.title && e.task == old.task) {
+                    duplicate = true
+                    break
+                }
+            }
+            if !duplicate { next.push(e.clone()) }
+        }
+        if !commit_local(rows, next) { std.sys.Stdio.eprintln("Could not save import."); return .Exit(1) }
+        output("Imported ${next.len() - rows.len()} of ${items.len()} items.\n")
+        return .Exit(0)
+    }
+    if args[0] == "add" || args[0] == "remove" {
+        if mutate_events(dir, args) { return .Exit(0) }
+        return .Exit(1)
+    }
+    .Exit(local_command(args, dir))
+}
+
+test "validates dates, times, and titles" {
+    assert parse_event("2024-02-29", "Meeting", "09:30").is_some()
+    assert parse_event("2025-02-29", "Meeting", "09:30").is_none()
+    assert parse_event("2024-02-29", "Meeting", "24:00").is_none()
+    assert parse_event("2024-02-29", "Meeting", "12:60").is_none()
+    assert parse_event("2024-02-29", "Meeting", "9:30").is_none()
+    assert parse_event("2024-02-29", "  ", "09:30").is_none()
+}
+
+test "event storage round trip" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let .Some(e) = parse_event("2024-02-29", "Meeting \"A\"", "09:30") else { assert false; return }
+        let events = Vec.new<Event>()
+        events.push(e)
+        assert save_events("/events.json", events)
+        let .Some(loaded) = load_events("/events.json") else { assert false; return }
+        assert loaded.len() == 1
+        assert loaded[0].title == "Meeting \"A\""
+        assert loaded[0].time == "09:30"
+        assert std.time.format_date(loaded[0].date) == "2024-02-29"
+    }
+}
+
+fn commit_local(original: Vec<Event>, updated: Vec<Event>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = data_dir() else { return false }
+    if !ensure_data_dir(dir) { return false }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "events.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return false }
+    let path = std.path.join(dir, "events.json")
+    let .Some(current) = load_events(path) else { return false }
+    if encode_events(current) != encode_events(original) { return false }
+    save_events(path, updated)
+}
+
+test "existing events without optional metadata still load" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write_atomic("/old.json", std.bytes.of_str("{\"events\":[{\"date\":\"2026-12-22\",\"title\":\"Review\",\"time\":\"12:00\"}]}"))?
+        let .Some(items) = load_events("/old.json") else { assert false; return }
+        assert items.len() == 1
+        assert items[0].repeat.is_empty()
+    }
+}
+
+test "local IDs survive deletion and are never reused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let d = std.time.parse_date("2026-12-22")?
+        let a = Event { date: d, title: "First", time: "09:00" }
+        let b = Event { date: d, title: "Second", time: "10:00" }
+        assert save_events("/ids.json", [a.clone(), b])
+        let .Some(initial) = load_events("/ids.json") else { assert false; return }
+        assert initial[0].local_id == 1
+        assert initial[1].local_id == 2
+        assert save_events("/ids.json", [initial[1].clone()])
+        let .Some(remaining) = load_events("/ids.json") else { assert false; return }
+        assert remaining[0].local_id == 2
+        assert save_events("/ids.json", [])
+        assert !save_events("/ids.json", [initial[0].clone()])
+        assert save_events("/ids.json", [a])
+        let .Some(fresh) = load_events("/ids.json") else { assert false; return }
+        assert fresh[0].local_id == 3
+    }
+}
+
+test "legacy IDs migrate and linked events cannot be persisted" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let legacy = "{\"events\":[{\"date\":\"2026-12-22\",\"title\":\"Old\",\"time\":\"09:00\"}]}"
+        std.sys.Fs.write_atomic("/legacy.json", std.bytes.of_str(legacy))?
+        let .Some(old) = load_events("/legacy.json") else { assert false; return }
+        assert old[0].local_id == 1
+        assert save_events("/legacy.json", old.clone())
+        let linked = Event { date: old[0].date, title: "Linked", time: "09:00", id: "omacal:12:123", local_id: 2 }
+        assert !save_events("/legacy.json", [linked.clone()])
+        assert !save_events("/legacy.json", [Event { id: "", remote: true, ..linked.clone() }])
+        let .Some(still) = load_events("/legacy.json") else { assert false; return }
+        assert still.len() == 1 && still[0].local_id == 1
+        assert save_events("/legacy.json", [])
+        assert save_events("/legacy.json", [Event { date: old[0].date, title: "New", time: "09:00" }])
+        let .Some(fresh) = load_events("/legacy.json") else { assert false; return }
+        assert fresh[0].local_id == 2
+    }
+}

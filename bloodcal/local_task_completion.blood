@@ -1,0 +1,84 @@
+namespace bloodcal
+
+fn next_local_task_date(e: Event) -> Option<std.time.Date> {
+    if e.repeat.is_empty() || e.undated { return .None }
+    let step = if e.every.is_empty() { 1i64 } else { cli_id(e.every).to_i64() }
+    if step < 1 || step > 999 { return .None }
+    let month_step = if e.repeat == "monthly" { step } else if e.repeat == "yearly" { step * 12 } else { 0i64 }
+    let candidate = e.date
+    let offset = 0i64
+    let limit = e.excluded.len().to_i64() + 500
+    let attempts = 0i64
+    while attempts < limit {
+        if month_step > 0 {
+            offset += 1
+            candidate = std.time.add_months(e.date, month_step * offset)
+            if candidate.day != e.date.day { attempts += 1; continue }
+        } else if e.repeat == "daily" {
+            candidate = std.time.add_days(candidate, step)
+        } else if e.repeat == "weekly" || e.repeat == "weekdays" {
+            let searched = 0i64
+            while searched <= 7 * step + 7 {
+                candidate = std.time.add_days(candidate, 1)
+                if series_index(e, candidate) > 0 { break }
+                searched += 1
+            }
+            if searched > 7 * step + 7 { return .None }
+        } else { return .None }
+        attempts += 1
+        if !e.until.is_empty() {
+            let .Some(until) = editor_date(e.until) else { return .None }
+            if day_no(candidate) > day_no(until) { return .None }
+        }
+        let ordinal = series_index(e, candidate)
+        if !e.count.is_empty() && ordinal > cli_id(e.count).to_i64() { return .None }
+        if matches_date(e, candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+fn complete_local_task(rows: Vec<Event>, e: Event) -> Vec<Event> {
+    if !e.task || e.done || e.remote || e.read_only || e.local_id == 0 { return rows.clone() }
+    let updated = Vec.new<Event>()
+    for row in rows {
+        if row.local_id != e.local_id { updated.push(row.clone()); continue }
+        if next_local_task_date(row) is .Some(next) {
+            let finished = Event { local_id: 0, done: true, repeat: "", every: "", days: "", count: "", until: "", excluded: "", ..row.clone() }
+            let active = following_instance(row, next)
+            active.done = false
+            updated.push(active)
+            updated.push(finished)
+        } else {
+            updated.push(Event { done: true, ..row.clone() })
+        }
+    }
+    updated
+}
+
+test "completing a recurring task advances its stable ID and retains history" {
+    let d = std.time.parse_date("2026-12-21")?
+    let task = Event { date: d, title: "Review", time: "09:00", task: true, local_id: 7, repeat: "weekly", days: "MO,WE", count: "3", task_list: "local-list-1" }
+    let first = complete_local_task([task.clone()], task)
+    assert first.len() == 2
+    assert first[0].local_id == 7 && !first[0].done
+    assert std.time.format_date(first[0].date) == "2026-12-23"
+    assert first[0].count == "2" && first[0].task_list == "local-list-1"
+    assert first[1].local_id == 0 && first[1].done && first[1].repeat.is_empty()
+    let second = complete_local_task(first, first[0])
+    assert std.time.format_date(second[0].date) == "2026-12-28"
+    assert second[0].count == "1"
+    let last = complete_local_task(second, second[0])
+    assert last[0].local_id == 7 && last[0].done
+    assert last.len() == 3
+    assert complete_local_task(last, last[0]).len() == 3
+}
+
+test "recurring task completion respects end dates and skipped months" {
+    let d = std.time.parse_date("2024-01-31")?
+    let task = Event { date: d, title: "Review", time: "00:00", task: true, local_id: 1, repeat: "monthly", until: "2024-03-31" }
+    let .Some(next) = next_local_task_date(task) else { assert false; return }
+    assert std.time.format_date(next) == "2024-03-31"
+    let active = following_instance(task, next)
+    assert next_local_task_date(active).is_none()
+    assert complete_local_task([active.clone()], active)[0].done
+}

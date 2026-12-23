@@ -1,0 +1,221 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct Preferences {
+    hidden: Vec<str> = []
+    week_start: u64 = 0
+    hour_height: u64 = 48
+    second_zone: str = ""
+    fahrenheit: bool = false
+    week_days: u64 = 7
+    rolling: bool = false
+    reminders: bool = true
+    combine: bool = false
+    default_view: u64 = 3
+    hide_done: bool = false
+    quiet: str = ""
+    connected: bool = false
+}
+
+fn read_prefs() -> Preferences needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return Preferences {} }
+    let result = try {
+        let text = std.sys.Fs.read_text(std.path.join(dir, "preferences.json"))?
+        std.json.decode<Preferences>(text)?
+    } catch { _ => return Preferences {} }
+    if result.week_start > 6 { result.week_start = 0 }
+    if result.hour_height < 36 || result.hour_height > 96 { result.hour_height = 48 }
+    if result.default_view < 1 || result.default_view > 5 { result.default_view = 3 }
+    if result.week_days != 3 && result.week_days != 5 && result.week_days != 7 { result.week_days = 7 }
+    result
+}
+
+fn write_prefs(prefs: Preferences) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return false }
+    if !ensure_data_dir(dir) { return false }
+    try {
+        std.sys.Fs.write_atomic(std.path.join(dir, "preferences.json"), std.bytes.of_str(std.json.encode(prefs)))?
+        true
+    } catch { _ => false }
+}
+
+fn show_rows(rows: Vec<Event>, prefs: Preferences, panel: str) -> Vec<Event> {
+    let seen = Set.new<str>()
+    let out = Vec.new<Event>()
+    for e in rows {
+        if (panel.is_empty() || panel == "list") && !e.calendar_key.is_empty() && prefs.hidden.contains(e.calendar_key) { continue }
+        if e.undated && panel != "tasks" && panel != "search" { continue }
+        if panel != "tasks" && prefs.hide_done && e.task && e.done { continue }
+        if !e.repeat.is_empty() && panel == "search" && !e.task {
+            let key = if e.remote { "remote-${e.id}" } else if e.read_only { e.id.clone() } else { "local-${e.source}" }
+            if seen.contains(key) { continue }
+            seen.insert(key)
+        }
+        if prefs.combine && !e.task && panel.is_empty() {
+            let key = "${day_no(e.date)}/${e.time}/${e.end_time}/${e.title}"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+fn draw_preferences(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, active: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Preferences", heading)
+    v.text("startup", "Open BloodCal in", body)
+    let names = ["Day", "Week", "Month", "Year", "Big year"]
+    v.row("startup-view", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..5u64 {
+            v.button_box("view-${i}", names[i], .Hug, .Hug, if s.prefs.default_view == i+1 { active } else { button }, .Setting(i+1))
+        }
+    }
+    v.text("week", "Week length", body)
+    v.row("days", ui.Box { gap: 6.0 }) { mut v =>
+        for n in [3u64, 5u64, 7u64] {
+            v.button_box("days-${n}", "${n} days", .Hug, .Hug, if s.prefs.week_days == n { active } else { button }, .Setting(10+n))
+        }
+    }
+    v.row("first", ui.Box { gap: 4.0 }) { mut v =>
+        v.text("caption", "Week starts", body)
+        let labels = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+        for i in 0..7u64 {
+            v.button_box("start-${i}", labels[i], .Hug, .Hug, if s.prefs.week_start == i { active } else { button }, .Setting(30+i))
+        }
+    }
+    v.row("scale", ui.Box { gap: 6.0 }) { mut v =>
+        v.button_box("less", "−", .Hug, .Hug, button, .Setting(24))
+        v.text("scale-label", "Timeline · ${s.prefs.hour_height} pt per hour", body)
+        v.button_box("more", "+", .Hug, .Hug, button, .Setting(25))
+        v.button_box("temperature", if s.prefs.fahrenheit { "Weather °F" } else { "Weather °C" }, .Hug, .Hug, button, .Setting(26))
+    }
+    v.text("zone-caption", "Second time zone for selected date · leave blank to hide", body)
+    v.text_field("zone", "Europe/London", s.zone_input, ui.FieldSpec { style: button }, { move c => Msg.ZoneInput(move c) })
+    if s.prefs.week_days == 7 {
+        v.button_box("rolling", if s.prefs.rolling { "Start on selected date" } else { "Use week start" }, .Hug, .Hug, button, .Setting(20))
+    }
+    v.button_box("hide", if s.prefs.hide_done { "Show completed tasks on grid" } else { "Hide completed tasks on grid" }, .Hug, .Hug, button, .Setting(21))
+    v.button_box("combine", if s.prefs.combine { "Show duplicate meetings separately" } else { "Combine matching meetings" }, .Hug, .Hug, button, .Setting(22))
+    v.button_box("reminders", if s.prefs.reminders { "Desktop reminders on" } else { "Desktop reminders off" }, .Hug, .Hug, if s.prefs.reminders { active } else { button }, .Setting(23))
+    v.text_box("quiet-hint", "Skip local reminders for titles containing this phrase", .Fill, .Hug, body)
+    v.text_field("quiet", "Optional phrase", s.query, ui.FieldSpec { style: button }, { move c => Msg.Query(move c) })
+    v.button_box("close", "Done", .Hug, .Hug, active, .Cancel)
+}
+
+fn draw_palette(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId) {
+    v.text("commands-title", "Commands", heading)
+    v.text_field("command", "Find a command", s.query, ui.FieldSpec { style: button }, { move c => Msg.Query(move c) })
+    v.scroll("command-list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        let options = ["New event","Quick create","New task","Search","Tasks","Upcoming events","Today","Day","Week","Month","Year","Big year","Preferences","Keyboard shortcuts"]
+        let first = true
+        for i in 0..options.len() {
+            let name = options[i]
+            if std.text.lower(name).contains(std.text.lower(s.query.value.trim())) {
+                if first { v.key(.Enter, ui.Mods {}, .Command(i)); first = false }
+                v.button_box("cmd-${i}", name, .Fill, .Hug, button, .Command(i))
+            }
+        }
+    }
+    v.button_box("back", "Close", .Hug, .Hug, button, .Cancel)
+}
+
+test "display options keep completed tasks accessible" {
+    let d = std.time.parse_date("2026-12-22")?
+    let event = Event { date: d, title: "Sync", time: "10:00" }
+    let done = Event { date: d, title: "Report", time: "11:00", task: true, done: true }
+    let rows: Vec<Event> = [event.clone(),event.clone(),done]
+    let prefs = Preferences { combine: true, hide_done: true }
+    assert show_rows(rows, prefs, "").len() == 1
+    assert show_rows(rows, prefs, "tasks").len() == 3
+}
+
+fn aligned_week(d: std.time.Date, first: u64) -> std.time.Date {
+    std.time.add_days(d, -((quick_weekday(d) + 7 - first.to_i64()) % 7))
+}
+
+fn month_grid(d: std.time.Date, first: u64) -> std.time.Date {
+    aligned_week(std.time.add_days(d, 1 - d.day.to_i64()), first)
+}
+
+fn secondary_hours(day: std.time.Date, zone: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let hours = Vec.new<str>()
+    for h in 0..24u64 {
+        let label = "—"
+        if cli_local_ms(day, clock_text(h.to_i64() * 60)) is .Some(ms) {
+            let stamp = std.time.Timestamp { ns: ms * 1000000 }
+            if dav_zone_wall(stamp, zone) is .Some(wall) {
+                if wall.len() == 15 { label = "${wall[9..11]}:${wall[11..13]}" }
+            }
+        }
+        hours.push(label)
+    }
+    hours
+}
+
+test "custom weeks span year boundaries and align the first grid cell" {
+    let d = std.time.parse_date("2027-01-01")?
+    assert std.time.format_date(month_grid(d, 6)) == "2026-12-27"
+    assert std.time.format_date(month_grid(d, 4)) == "2027-01-01"
+    for i in 0..7u64 {
+        let first = aligned_week(d, i)
+        assert quick_weekday(first) == i.to_i64()
+        assert day_no(first) <= day_no(d) && day_no(d) - day_no(first) < 7
+    }
+}
+
+fn toggle_calendar(p: Preferences, id: str) -> Preferences {
+    let next = p.clone()
+    next.hidden = []
+    for old in p.hidden { if old != id { next.hidden.push(old.clone()) } }
+    if !p.hidden.contains(id) { next.hidden.push(id.clone()) }
+    next
+}
+
+fn calendar_choices() -> Vec<Destination> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Destination>()
+    let .Some(dir) = data_dir() else { return out }
+    if webcal_load(dir) is .Some(feeds) {
+        for sub in feeds.subscriptions { out.push(Destination { id: "webcal:${sub.name}", summary: "WebCal · ${sub.name}" }) }
+    }
+    if google_load(dir) is .Some(store) {
+        for account in store.accounts {
+            for cal in account.calendars {
+                if cal.selected {
+                    out.push(Destination { id: "google:${google_escape(account.email)}:${google_escape(cal.id)}", summary: "${account.email} · ${cal.summary}" })
+                }
+            }
+        }
+    }
+    if dav_accounts(dir) is .Some(accounts) {
+        for account in accounts {
+            for cal in account.calendars {
+                out.push(Destination { id: dav_calendar_id(account, cal), summary: "${account.username} · ${cal.name}" })
+            }
+        }
+    }
+    out
+}
+
+fn draw_calendars(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, active: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Visible calendars", heading)
+    v.text_box("hint", "Choose calendars for the grid, upcoming list and widget. Hidden calendars still sync and remain searchable.", .Fill, .Hug, body)
+    v.scroll("calendars", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        if s.choices.is_empty() { v.text("empty", "No subscribed or connected calendars.", body) }
+        for i in 0..s.choices.len() {
+            let c = s.choices[i]
+            let visible = !s.prefs.hidden.contains(c.id)
+            v.button_box("cal-${i}", if visible { "✓ ${c.summary}" } else { c.summary.clone() }, .Fill, .Hug, if visible { active } else { button }, .Visibility(c.id.clone()))
+        }
+    }
+    v.button_box("close", "Done", .Hug, .Hug, button, .Cancel)
+}
+
+test "hiding one of two calendars with the same name keeps it searchable" {
+    let date = std.time.parse_date("2027-01-01")?
+    let a = Event { date, title: "One", time: "09:00", calendar: "Team", calendar_key: "google:a" }
+    let b = Event { title: "Two", calendar_key: "google:b", ..a.clone() }
+    let p = toggle_calendar(Preferences {}, "google:a")
+    assert show_rows([a.clone(),b.clone()],p,"")[0].title == "Two"
+    assert show_rows([a.clone(),b.clone()],p,"search").len() == 2
+    assert show_rows([a,b],toggle_calendar(p,"google:a"),"list").len() == 2
+}

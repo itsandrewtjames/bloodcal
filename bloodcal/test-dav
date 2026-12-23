@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+toolchain="$HOME/.local/opt/bloodcal/usr"
+export PATH="$HOME/.blood/bin:$toolchain/bin:$PATH"
+export LD_LIBRARY_PATH="$toolchain/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+root=$(mktemp -d)
+server=
+cleanup() {
+    if [[ -n $server ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
+    rm -rf "$root"
+}
+trap cleanup EXIT
+mkdir -p "$root/app" "$root/bin" "$root/data"
+cp dav*.blood ical.blood "$root/app/"
+printf 'Package { name: "bloodcal", version: "0.1.0", entry: "bloodcal.main" }\n' > "$root/package.blood"
+python3 - "$PWD" "$root/app/support.blood" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+source = (root / "events.blood").read_text()
+def section(file, start, end):
+    text = (root / file).read_text()
+    return text[text.index(start):text.index(end)]
+helpers = section("events.blood", "fn valid_time(", "fn parse_event(")
+helpers += section("recurrence.blood", "fn day_no(", "fn series_index(")
+helpers += section("editor.blood", "fn editor_date(", "fn editor_error(")
+helpers += section("quick.blood", "fn quick_weekday(", "fn quick_day_word(")
+helpers += section("commands.blood", "fn cli_id(", "fn cli_local_ms(")
+event = source[source.index("pub struct Event {"):source.index("@derive(std.Json)")]
+data = source[source.index("fn data_dir()"):source.index("fn valid_time(")]
+ensure = source[source.index("fn ensure_data_dir("):source.index("fn mutate_events(")]
+output = source[source.index("fn output("):source.index("fn ensure_data_dir(")]
+output = output[:output.index("\n}", output.index("fn output(")) + 2]
+pathlib.Path(sys.argv[2]).write_text("namespace bloodcal\n" + event + "\nstruct Destination { id: str, summary: str }\n" + data + ensure + output + helpers + "\n")
+PY
+cat > "$root/app/main.blood" <<'BLOOD'
+namespace bloodcal
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { return 2u8 }
+        if args[0] == "dav" { return dav_cli(args) }
+        if args[0] == "dump" {
+            for event in dav_events() {
+                output("${event.title}|${event.task}|${event.done}|${event.can_edit}\n")
+                if event.title == "Zoned" { output("Zoned time: ${event.time}\n") }
+            }
+            return 0u8
+        }
+        if args[0] == "toggle" || args[0] == "delete" {
+            for event in dav_events() {
+                if event.task {
+                    let updated = event.clone()
+                    updated.done = !event.done
+                    return if dav_write(if args[0] == "toggle" { "update" } else { "delete" }, updated) { 0u8 } else { 4u8 }
+                }
+            }
+            return 3u8
+        }
+        if args[0] == "zone" {
+            for event in dav_events() {
+                if event.title == "Zoned" {
+                    let updated = event.clone()
+                    updated.time = "15:00"
+                    updated.end_time = "16:00"
+                    return if dav_write("update", updated) { 0u8 } else { 4u8 }
+                }
+            }
+            return 3u8
+        }
+        if args[0] == "create" || args[0] == "create-second" {
+            let dates = dav_destinations()
+            if dates.is_empty() { return 3u8 }
+            let day = try { std.time.parse_date("2026-12-22")? } catch { _ => return 3u8 }
+            let index = if args[0] == "create-second" { 1u64 } else { 0u64 }
+            if index >= dates.len() { return 3u8 }
+            let event = Event { date: day, title: "Created", time: "09:00", end_time: "10:00", reminder: "15", id: dates[index].id.clone() }
+            return if dav_write("create", event) { 0u8 } else { 4u8 }
+        }
+        2u8
+    }
+}
+BLOOD
+cat > "$root/bin/secret-tool" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod +x "$root/bin/secret-tool"
+cat > "$root/server.py" <<'PY'
+import base64, http.server, pathlib, sys
+from xml.sax.saxutils import escape
+
+last_auth = ""
+state = {
+    "/cal/event.ics": ("1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event\r\nDTSTART:20261222T090000\r\nDTEND:20261222T100000\r\nSUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+    "/cal/zoned.ics": ("1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:zoned\r\nDTSTART;TZID=America/New_York:20261222T090000\r\nDTEND;TZID=America/New_York:20261222T100000\r\nSUMMARY:Zoned\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+    "/cal/task.ics": ("1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:task\r\nDUE;VALUE=DATE:20261222\r\nSUMMARY:Task\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"),
+}
+def xml(text):
+    return escape(text).replace("\r", "&#13;")
+def response(href, props):
+    return f"<d:response><d:href>{xml(href)}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def send(self, status, body=""):
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def authorized(self):
+        return self.headers.get("Authorization") in [
+            "Basic " + base64.b64encode(v).decode() for v in (b"user:pass", b"user2:pass2")
+        ]
+    def multi(self, content):
+        self.send(207, '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' + content + '</d:multistatus>')
+    def do_PROPFIND(self):
+        if not self.authorized(): return self.send(401)
+        if self.path == "/":
+            self.multi(response("/", "<d:current-user-principal><d:href>/principal/</d:href></d:current-user-principal>"))
+        elif self.path == "/principal/":
+            self.multi(response(self.path, "<c:calendar-home-set><d:href>/home/</d:href></c:calendar-home-set>"))
+        elif self.path == "/home/":
+            self.multi(response("/cal/", '<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set><c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/></c:supported-calendar-component-set>'))
+        else: self.send(404)
+    def do_REPORT(self):
+        if not self.authorized(): return self.send(401)
+        query = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        kind = "VTODO" if 'name="VTODO"' in query else "VEVENT"
+        self.multi("".join(response(path, f'<d:getetag>"{etag}"</d:getetag><c:calendar-data>{xml(raw)}</c:calendar-data>') for path, (etag, raw) in state.items() if f"BEGIN:{kind}" in raw))
+    def do_PUT(self):
+        global last_auth
+        if not self.authorized(): return self.send(401)
+        last_auth = self.headers.get("Authorization")
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+        existing = state.get(self.path)
+        if existing and self.headers.get("If-Match") != f'"{existing[0]}"': return self.send(412)
+        if not existing and self.headers.get("If-None-Match") != "*": return self.send(412)
+        state[self.path] = (str(int(existing[0]) + 1 if existing else 1), raw)
+        self.send(204 if existing else 201)
+    def do_DELETE(self):
+        if not self.authorized(): return self.send(401)
+        existing = state.get(self.path)
+        if not existing or self.headers.get("If-Match") != f'"{existing[0]}"': return self.send(412)
+        del state[self.path]
+        self.send(204)
+    def do_GET(self):
+        if self.path == "/last-auth": return self.send(200, last_auth)
+        if self.path == "/inspect":
+            return self.send(200, state["/cal/zoned.ics"][1])
+        self.send(404)
+    def do_POST(self):
+        if self.path == "/bump":
+            etag, raw = state["/cal/task.ics"]
+            state["/cal/task.ics"] = (str(int(etag) + 1), raw)
+            return self.send(204)
+        self.send(404)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+pathlib.Path(sys.argv[1]).write_text(str(server.server_port))
+server.serve_forever()
+PY
+binary="$PWD/run-linux"
+cd "$root"
+blood check
+blood test -k CalDAV
+blood test -k External
+blood build bloodcal.main -o "$root/harness"
+python3 "$root/server.py" "$root/port" &
+server=$!
+for attempt in {1..100}; do [[ -s $root/port ]] && break; sleep .05; done
+[[ -s $root/port ]]
+port=$(cat "$root/port")
+export XDG_DATA_HOME="$root/data" PATH="$root/bin:$PATH" TZ=UTC
+printf 'pass\n' | "$root/harness" dav setup caldav "http://127.0.0.1:$port/" user
+[[ $(stat -c %a "$root/data/bloodcal/dav/password") == 600 ]]
+[[ $(stat -c %a "$root/data/bloodcal/dav/accounts.json") == 600 ]]
+python3 - "$root/data/bloodcal/dav" <<'PYLEGACY'
+import json, pathlib, sys
+directory = pathlib.Path(sys.argv[1])
+accounts = directory / "accounts.json"
+store = json.loads(accounts.read_text())["accounts"][0]
+store.pop("password_file", None)
+legacy = directory / "store.json"
+legacy.write_text(json.dumps(store))
+legacy.chmod(0o600)
+accounts.unlink()
+PYLEGACY
+"$root/harness" dav sync
+"$root/harness" dump | tee "$root/rows" | grep -F 'Meeting|false|false|true'
+grep -F 'Task|true|false|true' "$root/rows"
+grep -F 'Zoned time: 14:00' "$root/rows"
+"$root/harness" zone
+curl -fsS "http://127.0.0.1:$port/inspect" | grep -F 'DTSTART;TZID=America/New_York:20261222T100000'
+curl -fsS -X POST "http://127.0.0.1:$port/bump"
+if "$root/harness" toggle; then echo 'Stale task write succeeded' >&2; exit 1; fi
+"$root/harness" dav sync
+"$root/harness" toggle
+"$root/harness" dump | grep -F 'Task|true|true|true'
+"$root/harness" create
+"$root/harness" dump | grep -F 'Created|false|false|true'
+"$root/harness" delete
+if "$root/harness" dump | grep -F 'Task|'; then echo 'Deleted task remains' >&2; exit 1; fi
+printf 'pass2\n' | "$root/harness" dav setup caldav "http://127.0.0.1:$port/" user2
+[[ $(stat -c %a "$root/data/bloodcal/dav/password-1") == 600 ]]
+"$root/harness" dav status | grep -F 'user2'
+"$root/harness" create-second
+[[ $(curl -fsS "http://127.0.0.1:$port/last-auth") == "Basic dXNlcjI6cGFzczI=" ]]
+"$root/harness" dav sync
+echo 'CalDAV discovery, sync, conditional writes, creation and deletion passed.'
+printf '{"connected":true}\n' > "$root/data/bloodcal/preferences.json"
+python3 - "$binary" <<'PY'
+import json, subprocess, sys
+def call(*args, status=0):
+    p = subprocess.run([sys.argv[1], *args, "--json"], text=True, capture_output=True)
+    assert p.returncode == status, (args,p.stdout,p.stderr)
+    return json.loads(p.stdout).get("data")
+
+def find():
+    rows = call("events","list","--from","2026-12-20","--to","2026-12-31")
+    return [r for r in rows if r["title"].startswith("Roundtrip")]
+
+dest = next(c["id"] for c in call("calendars") if c["id"].startswith("dav:"))
+call("events","create","--title","Roundtrip","--date","2026-12-24",
+     "--start","10:00","--end","11:00","--calendar",dest)
+original = find()[0]["sourceId"]
+call("events","update",original,"--title","Roundtrip edited")
+edited = find()[0]
+assert edited["title"] == "Roundtrip edited"
+call("events","delete",original,status=6)
+call("events","delete",edited["sourceId"])
+assert not find()
+print("CalDAV CLI create, update, stale delete rejection and delete passed.")
+PY

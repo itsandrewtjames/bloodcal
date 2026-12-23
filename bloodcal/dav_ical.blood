@@ -1,0 +1,305 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct DavRow {
+    date: str = "", end_date: str = "", time: str = "", end_time: str = "",
+    title: str = "", location: str = "", notes: str = "", repeat: str = "", until: str = "",
+    every: str = "", days: str = "", count: str = "", reminder: str = "",
+    all_day: bool = false, task: bool = false, done: bool = false, editable: bool = false, undated: bool = false
+}
+
+struct DavFields {
+    start: str = "", end: str = "", due: str = "", title: str = "", location: str = "",
+    notes: str = "", status: str = "", rule: str = "", uid: str = "",
+    task: bool = false, complex: bool = false
+}
+
+fn dav_key(line: str) -> str {
+    let i = 0u64
+    while i < line.len() && line.byte(i) != 58 && line.byte(i) != 59 { i += 1 }
+    line[0..i].clone()
+}
+
+fn dav_value(line: str) -> str {
+    let i = 0u64
+    let quoted = false
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 34 { quoted = !quoted }
+        if c == 58 && !quoted { return line[(i + 1)..line.len()].clone() }
+        i += 1
+    }
+    ""
+}
+
+fn dav_unfold(raw: str) -> str {
+    raw.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
+}
+
+fn dav_fields(raw: str) -> Option<DavFields> {
+    let f = DavFields {}
+    let depth = 0u64
+    let component = ""
+    let finished = false
+    for line in dav_unfold(raw).lines() {
+        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" {
+            if finished { f.complex = true; continue }
+            if depth != 0 { return .None }
+            depth = 1
+            component = if line == "BEGIN:VEVENT" { "VEVENT" } else { "VTODO" }
+            f.task = component == "VTODO"
+            continue
+        }
+        if depth == 0 { continue }
+        if line == "END:${component}" && depth == 1 { depth = 0; finished = true; continue }
+        if line.starts_with("BEGIN:") { depth += 1; continue }
+        if line.starts_with("END:") { if depth > 1 { depth -= 1; continue }; return .None }
+        if depth != 1 { continue }
+        let key = dav_key(line)
+        let value = dav_value(line)
+        if key == "DTSTART" { f.start = line.clone() }
+        else if key == "DTEND" { f.end = line.clone() }
+        else if key == "DUE" { f.due = line.clone() }
+        else if key == "UID" { f.uid = value }
+        else if key == "SUMMARY" { f.title = ics_unescape(value) ?? value }
+        else if key == "LOCATION" { f.location = ics_unescape(value) ?? value }
+        else if key == "DESCRIPTION" { f.notes = ics_unescape(value) ?? value }
+        else if key == "STATUS" { f.status = value }
+        else if key == "RRULE" { f.rule = value }
+        else if key == "ATTENDEE" || key == "RECURRENCE-ID" || key == "RDATE" || key == "EXDATE" {
+            f.complex = true
+        }
+    }
+    if !finished || depth != 0 || f.uid.is_empty() || f.title.is_empty() { return .None }
+    .Some(f)
+}
+
+fn dav_stamp(line: str) -> Option<IcsStamp> needs { std.sys.Clock, std.sys.Fs } {
+    let value = dav_value(line)
+    if value.len() == 8 {
+        let .Some(date) = ics_date(value) else { return .None }
+        return .Some(IcsStamp { date, time: "", all_day: true })
+    }
+    if value.len() != 15 && value.len() != 16 { return .None }
+    for i in 0..15 {
+        let c = value.byte(i)
+        if (i == 8 && c != 84) || (i != 8 && (c < 48 || c > 57)) { return .None }
+    }
+    let rounded = "${value[0..13]}00"
+    let .Some(stamp) = ics_stamp("DTSTART", rounded) else { return .None }
+    if value.len() == 16 {
+        if value.byte(15) != 90 { return .None }
+        let date = std.time.format_date(stamp.date)
+        let iso = "${date}T${value[9..11]}:${value[11..13]}:00Z"
+        let instant = try { std.time.parse_rfc3339(iso)? } catch { _ => return .None }
+        let local = try { std.time.local(instant)? } catch { _ => return .None }
+        return .Some(IcsStamp { date: local.date, time: std.time.format_civil(local, "%H:%M"), all_day: false })
+    }
+    let zone = dav_tzid(line)
+    if !zone.is_empty() {
+        let .Some(instant) = dav_zone_instant(stamp.date, stamp.time, zone) else { return .None }
+        let local = try { std.time.local(instant)? } catch { _ => return .None }
+        return .Some(IcsStamp { date: local.date, time: std.time.format_civil(local, "%H:%M"), all_day: false })
+    }
+    .Some(stamp)
+}
+
+fn dav_rule(value: str, start: IcsStamp) -> Option<IcsRule> needs { std.sys.Clock, std.sys.Fs } {
+    let parts = Vec.new<str>()
+    for part in value.split(";") {
+        if part.starts_with("UNTIL=") {
+            let until = part[6..part.len()]
+            if until.len() == 16 || until.len() == 15 {
+                let .Some(stamp) = dav_stamp("DTSTART:${until}") else { return .None }
+                parts.push("UNTIL=${ics_basic(stamp.date)}")
+                continue
+            }
+        }
+        parts.push(part.clone())
+    }
+    ics_rule(std.text.join(parts, ";"), start)
+}
+
+struct DavAlarm { reminder: str = "", supported: bool = true, count: u64 = 0 }
+
+fn dav_alarm_minutes(line: str) -> Option<str> {
+    let key = dav_key(line)
+    if key != "TRIGGER" { return .None }
+    let value = dav_value(line)
+    let prefix = line[0..(line.len() - value.len() - 1)]
+    if prefix != "TRIGGER" && prefix != "TRIGGER;RELATED=START" && prefix != "TRIGGER;VALUE=DURATION" { return .None }
+    if !value.starts_with("-P") { return .None }
+    let i = 2u64
+    let in_time = false
+    let last = 0u64
+    let total = 0u64
+    let parts = 0u64
+    while i < value.len() {
+        if value.byte(i) == 84 {
+            if in_time { return .None }
+            in_time = true
+            i += 1
+            continue
+        }
+        let start = i
+        while i < value.len() && value.byte(i) >= 48 && value.byte(i) <= 57 { i += 1 }
+        if i == start || i >= value.len() { return .None }
+        let number = try { std.num.parse_u64(value[start..i])? } catch { _ => return .None }
+        if number > 10080 { return .None }
+        let unit = value.byte(i)
+        let rank = if !in_time && unit == 87 { 1u64 }
+            else if !in_time && unit == 68 { 2u64 }
+            else if in_time && unit == 72 { 3u64 }
+            else if in_time && unit == 77 { 4u64 }
+            else { return .None }
+        if rank <= last { return .None }
+        let multiplier = match rank { 1 => 10080u64, 2 => 1440u64, 3 => 60u64, _ => 1u64 }
+        total += number * multiplier
+        if total > 10080 { return .None }
+        last = rank
+        parts += 1
+        i += 1
+    }
+    if parts == 0 { return .None }
+    .Some("${total}")
+}
+
+fn dav_alarm(raw: str) -> DavAlarm {
+    let alarm = DavAlarm {}
+    let inside = false
+    let trigger = false
+    for line in dav_unfold(raw).lines() {
+        if line == "BEGIN:VALARM" {
+            if inside { alarm.supported = false }
+            inside = true
+            trigger = false
+            alarm.count += 1
+            if alarm.count > 1 { alarm.supported = false }
+        } else if line == "END:VALARM" {
+            if !trigger { alarm.supported = false }
+            inside = false
+        } else if inside && dav_key(line) == "TRIGGER" {
+            if trigger { alarm.supported = false }
+            trigger = true
+            if dav_alarm_minutes(line) is .Some(minutes) {
+                if alarm.count == 1 { alarm.reminder = minutes }
+            } else { alarm.supported = false }
+        }
+    }
+    if inside { alarm.supported = false }
+    if !alarm.supported { alarm.reminder = "" }
+    alarm
+}
+
+fn dav_alarm_trigger(minutes: str) -> Option<str> {
+    if minutes.is_empty() { return .None }
+    for i in 0..minutes.len() {
+        if minutes.byte(i) < 48 || minutes.byte(i) > 57 { return .None }
+    }
+    let n = try { std.num.parse_u64(minutes)? } catch { _ => return .None }
+    if n > 10080 { return .None }
+    .Some("TRIGGER:-PT${n}M")
+}
+
+fn dav_task_rule_supported(rule: str) -> bool {
+    if rule.is_empty() { return false }
+    let seen = Set.new<str>()
+    let freq = false
+    for part in rule.split(";") {
+        let fields = part.split("=")
+        if fields.len() != 2 || seen.contains(fields[0]) { return false }
+        seen.insert(fields[0].clone())
+        if fields[0] == "FREQ" {
+            if fields[1] != "DAILY" && fields[1] != "WEEKLY" && fields[1] != "MONTHLY" && fields[1] != "YEARLY" { return false }
+            freq = true
+        } else if fields[0] == "COUNT" || fields[0] == "INTERVAL" {
+            for i in 0..fields[1].len() { if fields[1].byte(i) < 48 || fields[1].byte(i) > 57 { return false } }
+            let n = try { std.num.parse_u64(fields[1])? } catch { _ => return false }
+            if n == 0 || n > 9999 || (fields[0] == "INTERVAL" && n > 999) { return false }
+        } else if fields[0] != "UNTIL" { return false }
+    }
+    freq && !(seen.contains("COUNT") && seen.contains("UNTIL"))
+}
+
+fn dav_row(raw: str, writable: bool) -> Option<DavRow> needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(f) = dav_fields(raw) else { return .None }
+    let alarm = dav_alarm(raw)
+    let start_line = if f.task && f.start.is_empty() { f.due.clone() } else { f.start.clone() }
+    if f.status == "CANCELLED" { return .None }
+    if f.task && start_line.is_empty() {
+        let day = try { std.time.parse_date("1970-01-01")? } catch { _ => return .None }
+        return .Some(DavRow { date: std.time.format_date(day), title: f.title.clone(),
+            location: f.location.clone(), notes: f.notes.clone(), reminder: alarm.reminder.clone(), all_day: true, task: true,
+            done: f.status == "COMPLETED", editable: writable && !f.complex && f.rule.is_empty(), undated: true })
+    }
+    let .Some(start) = dav_stamp(start_line) else { return .None }
+    let row = DavRow {
+        date: std.time.format_date(start.date), time: start.time.clone(), all_day: start.all_day,
+        title: f.title.clone(), location: f.location.clone(), notes: f.notes.clone(), reminder: alarm.reminder.clone(),
+        task: f.task, done: f.status == "COMPLETED",
+        editable: writable && !f.complex && (f.rule.is_empty() || (f.task && dav_task_rule_supported(f.rule)))
+    }
+    let end_line = if f.task { if f.start.is_empty() { "" } else { f.due.clone() } } else { f.end.clone() }
+    if !end_line.is_empty() {
+        let .Some(end) = dav_stamp(end_line) else { return .None }
+        row.end_time = end.time.clone()
+        if start.all_day && !f.task {
+            row.end_date = std.time.format_date(std.time.add_days(end.date, -1))
+        } else {
+            row.end_date = std.time.format_date(end.date)
+        }
+    }
+    if !f.rule.is_empty() {
+        let rule = dav_rule(f.rule, start)
+        if rule.is_none() { return .None }
+        let .Some(r) = rule else { return .None }
+        row.repeat = r.repeat.clone()
+        row.until = r.until.clone()
+        row.every = r.every.clone()
+        row.days = r.days.clone()
+        row.count = r.count.clone()
+    }
+    .Some(row)
+}
+
+fn dav_event(row: DavRow, calendar: str, color: str, id: str) -> Option<Event> {
+    let date = try { std.time.parse_date(row.date)? } catch { _ => return .None }
+    .Some(Event {
+        date, title: row.title.clone(), time: row.time.clone(), end_time: row.end_time.clone(),
+        end_date: row.end_date.clone(), all_day: row.all_day, task: row.task, done: row.done,
+        calendar: calendar.clone(), color: color.clone(), id: id.clone(), location: row.location.clone(), notes: row.notes.clone(),
+        reminder: row.reminder.clone(), repeat: row.repeat.clone(), until: row.until.clone(), every: row.every.clone(), days: row.days.clone(), count: row.count.clone(), remote: true,
+        read_only: !row.editable, can_edit: row.editable
+    })
+}
+
+test "CalDAV reads folded events, tasks and date boundaries" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    let raw = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART;VALUE=DATE:20261222\r\nDTEND;VALUE=DATE:20261225\r\nSUMMARY:Long\r\n title\r\nDESCRIPTION:One\\nTwo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let .Some(row) = dav_row(raw, true) else { assert false; return }
+    assert row.title == "Longtitle"
+    assert row.end_date == "2026-12-24"
+    assert row.notes == "One\nTwo"
+    assert row.editable
+    let todo = "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:b\nDUE;VALUE=DATE:20261223\nSUMMARY:Task\nSTATUS:COMPLETED\nEND:VTODO\nEND:VCALENDAR"
+    let .Some(task) = dav_row(todo, false) else { assert false; return }
+    assert task.task && task.done && !task.editable
+    assert task.date == "2026-12-23"
+    }
+}
+
+test "CalDAV maps relative alarms without flattening unsupported alarms" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let raw = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:a\nDTSTART:20261222T090000\nSUMMARY:Meeting\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT1H30M\nDESCRIPTION:Meeting\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR"
+        let .Some(row) = dav_row(raw, true) else { assert false; return }
+        assert row.reminder == "90"
+        let .Some(event) = dav_event(row, "Work", "", "dav:test") else { assert false; return }
+        assert event.reminder == "90"
+        assert dav_alarm_minutes("TRIGGER:-P1D").unwrap_or("") == "1440"
+        assert dav_alarm_minutes("TRIGGER;RELATED=END:-PT15M").is_none()
+        assert dav_alarm_minutes("TRIGGER:20261222T080000Z").is_none()
+        assert dav_alarm_trigger("10081").is_none()
+        let multiple = "${raw}\nBEGIN:VALARM\nTRIGGER:-PT5M\nEND:VALARM"
+        assert !dav_alarm(multiple).supported
+    }
+}
