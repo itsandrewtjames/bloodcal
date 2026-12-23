@@ -30,7 +30,7 @@ fn reminder_due(e: Event, now: i64) -> Option<i64> {
         hour * 60 + minute
     }
     let due = std.time.days_from_civil(e.date) * 1440 + start - lead.to_i64()
-    if due == now { .Some(due) } else { .None }
+    if due <= now && now - due <= 5 { .Some(due) } else { .None }
 }
 
 fn reminder_key(e: Event) -> str {
@@ -46,7 +46,7 @@ fn reminder_notify(e: Event) -> bool needs { std.sys.Process } {
     std.sys.arg(mut cmd, e.title)
     std.sys.arg(mut cmd, "${std.time.format_date(e.date)} ${if e.all_day { "All day" } else { e.time }}")
     std.sys.timeout(mut cmd, 2000000000u64)
-    try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+    try { let result = std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code { code: 0 }) } catch { _ => false }
 }
 
 fn reminder_load(path: str) -> Option<ReminderLog> needs { std.sys.Fs } {
@@ -123,7 +123,8 @@ test "reminder due uses local event time and lead minutes" {
     let e = Event { date: d, title: "Planning", time: "09:00", reminder: "15", id: "local:1" }
     assert reminder_due(e, base + 525).is_some()
     assert reminder_due(e, base + 524).is_none()
-    assert reminder_due(e, base + 526).is_none()
+    assert reminder_due(e, base + 530).is_some()
+    assert reminder_due(e, base + 531).is_none()
     e.id = "omacal:123"
     assert reminder_due(e, base + 525).is_none()
     e.id = "local:1"
@@ -148,4 +149,22 @@ test "reminder keys distinguish occurrences and leads" {
     e.date = d
     e.reminder = "30"
     assert !reminder_seen(log, reminder_key(e))
+}
+
+fn remind_once(dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let prefs = read_prefs()
+    if !prefs.reminders { return 0 }
+    let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return 4 }
+    if prefs.connected {
+        for e in provider_rows() { rows.push(e.clone()) }
+    }
+    let today = bloodcal.calendar.today()
+    let alerts = Vec.new<Event>()
+    for e in expand(rows, std.time.add_days(today, -1), std.time.add_days(today, 8)) {
+        if !e.reminder.is_empty() && (prefs.quiet.is_empty() || !std.text.lower(e.title).contains(std.text.lower(prefs.quiet))) {
+            alerts.push(e.clone())
+        }
+    }
+    check_reminders(alerts)
+    0
 }

@@ -2,40 +2,137 @@ namespace bloodcal
 
 fn day_no(d: std.time.Date) -> i64 { std.time.days_from_civil(d) }
 
-fn matches_date(e: Event, d: std.time.Date) -> bool {
+fn last_day(e: Event) -> std.time.Date { editor_date(e.end_date) ?? e.date }
+
+fn span_days(e: Event) -> i64 { day_no(last_day(e)) - day_no(e.date) }
+
+fn valid_series(e: Event) -> bool {
+    if !e.end_date.is_empty() && (editor_date(e.end_date).is_none() || span_days(e) < 0 || span_days(e) > 3660 || e.task) { return false }
+    if e.repeat.is_empty() { return e.every.is_empty() && e.days.is_empty() && e.count.is_empty() }
+    if !e.every.is_empty() && (cli_id(e.every) == 0 || cli_id(e.every) > 999) { return false }
+    if !e.count.is_empty() && (cli_id(e.count) == 0 || cli_id(e.count) > 9999 || !e.until.is_empty()) { return false }
+    if !e.days.is_empty() {
+        if e.repeat != "weekly" { return false }
+        let seen = Set.new<str>()
+        for part in e.days.split(",") {
+            if !"MO,TU,WE,TH,FR,SA,SU".split(",").contains(part) || seen.contains(part) { return false }
+            seen.insert(part.clone())
+        }
+        if !seen.contains(weekday_code(e.date)) { return false }
+    }
+    true
+}
+
+fn weekday_code(d: std.time.Date) -> str {
+    let names = ["MO","TU","WE","TH","FR","SA","SU"]
+    names[quick_weekday(d).to_u64()].clone()
+}
+
+// One-based ordinal before exceptions. An excluded occurrence still uses its slot.
+fn series_index(e: Event, d: std.time.Date) -> i64 {
     let delta = day_no(d) - day_no(e.date)
-    if delta < 0 { return false }
+    if delta < 0 { return 0 }
+    let step = if e.every.is_empty() { 1i64 } else { cli_id(e.every).to_i64() }
+    if step < 1 || step > 999 { return 0 }
+    if e.repeat == "daily" { return if delta % step == 0 { delta/step + 1 } else { 0 } }
+    if e.repeat == "weekly" || e.repeat == "weekdays" {
+        let wd = quick_weekday(e.date)
+        let week = (delta+wd)/7
+        if week % step != 0 { return 0 }
+        let days = if e.repeat == "weekdays" { "MO,TU,WE,TH,FR" } else if e.days.is_empty() { weekday_code(e.date) } else { e.days.clone() }
+        let parts = days.split(",")
+        if !parts.contains(weekday_code(d)) { return 0 }
+        let idx = week / step * parts.len().to_i64()
+        let names = ["MO","TU","WE","TH","FR","SA","SU"]
+        for i in 0..7u64 {
+            if !parts.contains(names[i]) { continue }
+            if i.to_i64() < wd { idx -= 1 }
+            if i.to_i64() <= quick_weekday(d) { idx += 1 }
+        }
+        return idx
+    }
+    if e.repeat == "monthly" || e.repeat == "yearly" {
+        if d.day != e.date.day { return 0 }
+        let months = (d.year.to_i64()-e.date.year.to_i64())*12+d.month.to_i64()-e.date.month.to_i64()
+        let stride = if e.repeat == "monthly" { step } else { step*12 }
+        if months % stride != 0 { return 0 }
+        if e.date.day <= 28 || e.count.is_empty() { return months/stride+1 }
+        let idx = 0i64
+        let offset = 0i64
+        while offset <= months {
+            if std.time.add_months(e.date, offset).day == e.date.day { idx += 1 }
+            offset += stride
+        }
+        return idx
+    }
+    if delta == 0 { 1 } else { 0 }
+}
+
+fn matches_date(e: Event, d: std.time.Date) -> bool {
     if !e.until.is_empty() {
-        let end = try { std.time.parse_date(e.until)? } catch { _ => return false }
+        let .Some(end) = editor_date(e.until) else { return false }
         if day_no(d) > day_no(end) { return false }
     }
     if !e.excluded.is_empty() && e.excluded.contains(std.time.format_date(d)) { return false }
-    match e.repeat {
-        "daily" => true
-        "weekly" => delta % 7 == 0
-        "monthly" => d.day == e.date.day
-        "yearly" => d.day == e.date.day && d.month == e.date.month
-        _ => delta == 0
-    }
+    let idx = series_index(e, d)
+    idx > 0 && (e.count.is_empty() || idx <= cli_id(e.count).to_i64())
+}
+
+fn on_date(e: Event, date: std.time.Date) -> Event {
+    let span = span_days(e)
+    Event { date, end_date: if span > 0 { std.time.format_date(std.time.add_days(date, span)) } else { "" }, ..e.clone() }
 }
 
 fn expand(rows: Vec<Event>, first: std.time.Date, last: std.time.Date) -> Vec<Event> {
     let out = Vec.new<Event>()
     for i in 0..rows.len() {
         let e = rows[i]
+        let lower = std.time.add_days(first, -std.num.clamp(span_days(e), 0i64, 3660i64))
         if e.repeat.is_empty() {
-            if day_no(e.date) >= day_no(first) && day_no(e.date) <= day_no(last) {
-                out.push(Event { source: i, ..e.clone() })
-            }
+            if day_no(e.date) >= day_no(lower) && day_no(e.date) <= day_no(last) { out.push(Event { source: i, ..e.clone() }) }
             continue
         }
-        let d = if day_no(e.date) > day_no(first) { e.date } else { first }
+        let d = if day_no(e.date) > day_no(lower) { e.date } else { lower }
         while day_no(d) <= day_no(last) {
-            if matches_date(e, d) { out.push(Event { date: d, source: i, ..e.clone() }) }
+            if matches_date(e, d) {
+                let instance = on_date(e, d)
+                instance.source = i
+                out.push(instance)
+            }
             d = std.time.add_days(d, 1)
         }
     }
     out
+}
+
+fn visible_segments(events: Vec<Event>, first: std.time.Date, last: std.time.Date) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for e in events {
+        if span_days(e) <= 0 { out.push(e.clone()); continue }
+        let d = if day_no(e.date) < day_no(first) { first } else { e.date }
+        let end = last_day(e)
+        while day_no(d) <= day_no(end) && day_no(d) <= day_no(last) {
+            let piece = Event { date: d, segment_start: std.time.format_date(e.date), ..e.clone() }
+            out.push(piece)
+            d = std.time.add_days(d, 1)
+        }
+    }
+    out
+}
+
+fn whole_event(e: Event) -> Event {
+    let .Some(d) = editor_date(e.segment_start) else { return e.clone() }
+    Event { date: d, segment_start: "", ..e.clone() }
+}
+
+fn following_rows(rows: Vec<Event>, index: u64, d: std.time.Date, replacement: Option<Event>) -> Vec<Event> {
+    let e = rows[index]
+    if day_no(e.date) == day_no(d) { return apply_edit(rows, index, d, false, replacement) }
+    let result = rows.clone()
+    result[index].until = std.time.format_date(std.time.add_days(d, -1))
+    result[index].count = ""
+    if replacement is .Some(item) { result.push(Event { id: "", local_id: 0, ..item.clone() }) }
+    result
 }
 
 fn order_events(mut events: Vec<Event>) {
@@ -80,4 +177,45 @@ test "a detached occurrence replaces only one weekly meeting" {
     assert instances.len() == 3
     assert instances[1].time == "14:00"
     assert instances[2].title == "Weekly"
+}
+
+test "fortnightly selections and exceptions consume count" {
+    let d = std.time.parse_date("2026-12-21")?
+    let e = Event { date: d, title: "Review", time: "11:00", repeat: "weekly", every: "2", days: "MO,WE", count: "4", excluded: "2026-12-23" }
+    assert valid_series(e)
+    let items = expand([e], d, std.time.add_days(d, 60))
+    assert items.len() == 3
+    assert std.time.format_date(items[2].date) == "2027-01-06"
+}
+
+test "overnight edges preserve the start when opened from a later day" {
+    let d = std.time.parse_date("2026-12-31")?
+    let e = Event { date: d, end_date: "2027-01-02", title: "Holiday", time: "20:00", end_time: "10:00" }
+    assert cli_valid_event(e)
+    let later = std.time.add_days(d, 1)
+    let items = visible_segments(expand([e], later, later), later, later)
+    assert items.len() == 1
+    assert day_no(whole_event(items[0]).date) == day_no(d)
+}
+
+fn following_instance(e: Event, date: std.time.Date) -> Event {
+    let result = on_date(e, date)
+    if !e.count.is_empty() {
+        let left = cli_id(e.count).to_i64() - series_index(e, date) + 1
+        result.count = "${left}"
+    }
+    result
+}
+
+test "split a counted series and retain its remaining occurrences" {
+    let d = std.time.parse_date("2026-12-21")?
+    let e = Event { date: d, time: "09:00", title: "Meeting", repeat: "daily", count: "5" }
+    let split = std.time.add_days(d, 2)
+    let changed = following_instance(e, split)
+    changed.title = "Revised"
+    let result = following_rows([e], 0, split, .Some(changed))
+    let events = expand(result, d, std.time.add_days(d, 9))
+    assert events.len() == 5
+    assert events[1].title == "Meeting"
+    assert events[2].title == "Revised"
 }

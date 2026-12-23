@@ -1,0 +1,7 @@
+[Unit]
+Description=BloodCal sync
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bloodcal sync
+UMask=0077

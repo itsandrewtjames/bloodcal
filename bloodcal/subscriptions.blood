@@ -57,7 +57,7 @@ fn webcal_url_valid(url: str) -> bool {
     host_chars > 0
 }
 
-fn webcal_fetch(url: str) -> Option<str> needs { std.sys.Process } {
+fn webcal_fetch(url: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if !webcal_url_valid(url) { return .None }
     let cmd = std.sys.command("curl")
     for arg in ["-q", "--proto", "=https", "--proto-redir", "=https", "--location",
@@ -70,7 +70,7 @@ fn webcal_fetch(url: str) -> Option<str> needs { std.sys.Process } {
     if out.truncated || out.timed_out || out.spawn.is_some() { return .None }
     if !(out.status is .Code { code: 0 }) { return .None }
     let raw = try { std.bytes.to_str(out.stdout)? } catch { _ => return .None }
-    let .Some(events) = decode_ics(raw) else { return .None }
+    let .Some(events) = decode_external_ics(raw) else { return .None }
     .Some(encode_ics(events))
 }
 
@@ -95,7 +95,7 @@ fn webcal_print(store: WebcalStore) needs { std.sys.Stdio } {
     for sub in store.subscriptions { output("${sub.name}\n") }
 }
 
-fn webcal_mutate(args: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+fn webcal_mutate(args: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if !ensure_data_dir(dir) || !ensure_data_dir(webcal_dir(dir)) {
         std.sys.Stdio.eprintln("Could not create subscription storage.")
         return 4
@@ -148,7 +148,7 @@ fn webcal_mutate(args: Vec<str>, dir: str) -> u8 needs { std.sys.Process, std.sy
     0
 }
 
-pub fn subscription_command(args: Vec<str>, dir: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+pub fn subscription_command(args: Vec<str>, dir: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     if args.is_empty() { return 2 }
     if args[0] == "subscriptions" {
         if args.len() != 1 { std.sys.Stdio.eprintln("Usage: subscriptions"); return 2 }

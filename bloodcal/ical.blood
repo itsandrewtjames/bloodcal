@@ -1,7 +1,7 @@
 namespace bloodcal
 
 struct IcsStamp { date: std.time.Date, time: str, all_day: bool }
-struct IcsRule { repeat: str = "", until: str = "" }
+struct IcsRule { repeat: str = "", until: str = "", every: str = "", days: str = "", count: str = "" }
 struct IcsItem {
     title: str = "", uid: str = "", local_id: str = "", has_local_id: bool = false,
     start: str = "", end: str = "", due: str = "", rule: str = "", location: str = "", notes: str = "",
@@ -73,15 +73,21 @@ fn ics_rule(value: str, start: IcsStamp) -> Option<IcsRule> {
     if value.is_empty() { return .Some(IcsRule {}) }
     let repeat = ""
     let until = ""
+    let every = ""
+    let count = ""
+    let days = ""
     for part in value.split(";") {
         let pieces = part.split("=")
-        if pieces.len() != 2 { return .None }
+        if pieces.len() != 2 || pieces[1].is_empty() { return .None }
         if pieces[0] == "FREQ" && repeat.is_empty() {
             repeat = match pieces[1] {
                 "DAILY" => "daily", "WEEKLY" => "weekly", "MONTHLY" => "monthly", "YEARLY" => "yearly",
                 _ => return .None,
             }
-        } else if pieces[0] == "UNTIL" && until.is_empty() {
+        } else if pieces[0] == "COUNT" && count.is_empty() { count = pieces[1].clone() }
+        else if pieces[0] == "INTERVAL" && every.is_empty() { every = pieces[1].clone() }
+        else if pieces[0] == "BYDAY" && days.is_empty() { days = pieces[1].clone() }
+        else if pieces[0] == "UNTIL" && until.is_empty() {
             let date = if pieces[1].len() == 8 {
                 pieces[1].clone()
             } else {
@@ -95,7 +101,9 @@ fn ics_rule(value: str, start: IcsStamp) -> Option<IcsRule> {
         } else { return .None }
     }
     if repeat.is_empty() { return .None }
-    .Some(IcsRule { repeat, until })
+    if !valid_series(Event { date: start.date, time: start.time.clone(), title: "Rule", repeat: repeat.clone(),
+        until: until.clone(), every: every.clone(), days: days.clone(), count: count.clone() }) { return .None }
+    .Some(IcsRule { repeat, until, every, days, count })
 }
 
 fn ics_finish(item: IcsItem) -> Option<Event> {
@@ -106,15 +114,25 @@ fn ics_finish(item: IcsItem) -> Option<Event> {
     let .Some(start) = ics_stamp(key, raw_start) else { return .None }
     let time = start.time.clone()
     let end_time = ""
+    let end_date = ""
     if !raw_end.is_empty() {
         let end_key = if raw_end.len() == 8 { "DTEND;VALUE=DATE" } else { "DTEND" }
         let .Some(end) = ics_stamp(end_key, raw_end) else { return .None }
         if start.all_day != end.all_day { return .None }
         if start.all_day {
             let expected = std.time.days_from_civil(start.date) + (if item.task { 0 } else { 1 })
-            if std.time.days_from_civil(end.date) != expected { return .None }
+            if day_no(end.date) < expected || day_no(end.date) - expected > 3660 { return .None }
+            if day_no(end.date) > expected {
+                if item.task { return .None }
+                end_date = std.time.format_date(std.time.add_days(end.date, -1))
+            }
         } else {
-            if !bloodcal.calendar.same_day(start.date, end.date) || end.time <= start.time { return .None }
+            let span = day_no(end.date) - day_no(start.date)
+            if span < 0 || span > 3660 || (span == 0 && end.time <= start.time) { return .None }
+            if span > 0 {
+                if item.task { return .None }
+                end_date = std.time.format_date(end.date)
+            }
             end_time = end.time.clone()
         }
     }
@@ -132,7 +150,7 @@ fn ics_finish(item: IcsItem) -> Option<Event> {
         end_time: if !item.local_end.is_empty() { item.local_end.clone() } else { end_time }, all_day: start.all_day,
         id: if item.has_local_id { item.local_id.clone() } else { item.uid.clone() },
         location: item.location.clone(), notes: item.notes.clone(), calendar: item.calendar.clone(), color: item.color.clone(),
-        repeat: rule.repeat, until: rule.until, reminder: item.reminder.clone(), excluded: item.excluded.clone(),
+        end_date, repeat: rule.repeat, until: rule.until, every: rule.every, days: rule.days, count: rule.count, reminder: item.reminder.clone(), excluded: item.excluded.clone(),
         task: item.task, done: item.status == "COMPLETED",
     })
 }
@@ -252,13 +270,13 @@ fn encode_ics(rows: Vec<Event>) -> str {
         lines.push("SUMMARY:${ics_escape(e.title)}")
         if e.all_day {
             lines.push("DTSTART;VALUE=DATE:${ics_basic(e.date)}")
-            if !e.task { lines.push("DTEND;VALUE=DATE:${ics_basic(std.time.add_days(e.date, 1))}") }
+            if !e.task { lines.push("DTEND;VALUE=DATE:${ics_basic(std.time.add_days(last_day(e), 1))}") }
             if !e.time.is_empty() { lines.push("X-BLOODCAL-TIME:${ics_escape(e.time)}") }
             if !e.end_time.is_empty() { lines.push("X-BLOODCAL-END-TIME:${ics_escape(e.end_time)}") }
         } else {
             lines.push("DTSTART:${ics_basic(e.date)}T${e.time.replace(":", "")}00")
             if !e.end_time.is_empty() && !e.task {
-                lines.push("DTEND:${ics_basic(e.date)}T${e.end_time.replace(":", "")}00")
+                lines.push("DTEND:${ics_basic(last_day(e))}T${e.end_time.replace(":", "")}00")
             }
             if !e.end_time.is_empty() && e.task {
                 lines.push("DUE:${ics_basic(e.date)}T${e.end_time.replace(":", "")}00")
@@ -273,13 +291,18 @@ fn encode_ics(rows: Vec<Event>) -> str {
         if !e.excluded.is_empty() { lines.push("X-BLOODCAL-EXCLUDED:${ics_escape(e.excluded)}") }
         if !e.repeat.is_empty() {
             let freq = match e.repeat {
-                "daily" => "DAILY", "weekly" => "WEEKLY", "monthly" => "MONTHLY", "yearly" => "YEARLY", _ => "",
+                "daily" => "DAILY", "weekdays" => "WEEKLY", "weekly" => "WEEKLY", "monthly" => "MONTHLY", "yearly" => "YEARLY", _ => "",
             }
             if !freq.is_empty() {
                 let until = if e.until.is_empty() { "" }
                     else if e.all_day { ";UNTIL=${e.until.replace("-", "")}" }
                     else { ";UNTIL=${e.until.replace("-", "")}T${e.time.replace(":", "")}00" }
-                lines.push("RRULE:FREQ=${freq}${until}")
+                let extra = ""
+                if !e.every.is_empty() { extra.push(";INTERVAL=${e.every}") }
+                if !e.count.is_empty() { extra.push(";COUNT=${e.count}") }
+                if e.repeat == "weekdays" { extra.push(";BYDAY=MO,TU,WE,TH,FR") }
+                else if !e.days.is_empty() { extra.push(";BYDAY=${e.days}") }
+                lines.push("RRULE:FREQ=${freq}${extra}${until}")
             }
         }
         lines.push(if e.task { "END:VTODO" } else { "END:VEVENT" })
@@ -348,9 +371,86 @@ test "iCalendar rejects unsupported or malformed input atomically" {
     assert decode_ics("${prefix}DTSTART:20261222T110000Z${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20260230T110000${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20261222T110030${suffix}").is_none()
-    assert decode_ics("${prefix}DTSTART;VALUE=DATE:20261222\nDTEND;VALUE=DATE:20261224${suffix}").is_none()
+    assert decode_ics("${prefix}DTSTART;VALUE=DATE:20261222\nDTEND;VALUE=DATE:20261221${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20261222T110000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20261222T110000\nEXDATE:20261223T110000${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20261222T110000\nSUMMARY:Duplicate${suffix}").is_none()
     assert decode_ics("${prefix}DTSTART:20261222T110000").is_none()
+}
+
+test "calendar transfer preserves multi-day and interval recurrence" {
+    let d = std.time.parse_date("2026-12-21")?
+    let e = Event { date: d, time: "18:00", end_time: "09:00", end_date: "2026-12-22", title: "Offsite", repeat: "weekly", days: "MO,WE", every: "2", count: "5" }
+    let .Some(items) = decode_ics(encode_ics([e])) else { assert false; return }
+    assert items[0].end_date == "2026-12-22"
+    assert items[0].days == "MO,WE"
+    assert items[0].every == "2"
+    assert items[0].count == "5"
+}
+
+fn decode_external_ics(input: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Clock } {
+    let lines = dav_unfold(input).lines()
+    let zoned = false
+    let recurring = false
+    let component = false
+    let timezone = false
+    let zone_name = ""
+    let normalized = ""
+    for line in lines {
+        if line == "BEGIN:VTIMEZONE" {
+            if timezone || component { return .None }
+            timezone = true
+            zone_name = ""
+            continue
+        }
+        if timezone {
+            if dav_key(line) == "TZID" { zone_name = dav_value(line) }
+            if line == "END:VTIMEZONE" {
+                if !dav_zone_name(zone_name) || dav_zone_offset(zone_name, 0).is_none() { return .None }
+                timezone = false
+            }
+            continue
+        }
+        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" { component = true }
+        if line == "END:VEVENT" || line == "END:VTODO" { component = false }
+        let key = dav_key(line)
+        if component && (key == "RRULE" || key == "RDATE" || key == "EXDATE" || key == "RECURRENCE-ID") {
+            recurring = true
+        }
+        if component && (key == "DTSTART" || key == "DTEND" || key == "DUE") {
+            let value = dav_value(line)
+            let zone = dav_tzid(line)
+            if !zone.is_empty() || value.ends_with("Z") {
+                if value.len() != 15 && value.len() != 16 { return .None }
+                for i in 0..15 {
+                    let c = value.byte(i)
+                    if (i == 8 && c != 84) || (i != 8 && (c < 48 || c > 57)) { return .None }
+                }
+                if value[13..15] != "00" { return .None }
+                let prefix = line[0..(line.len() - value.len() - 1)].clone()
+                for parameter in prefix.split(";") {
+                    if parameter != key && !parameter.starts_with("TZID=") && parameter != "VALUE=DATE-TIME" { return .None }
+                }
+                if !zone.is_empty() && value.ends_with("Z") { return .None }
+                let .Some(stamp) = dav_stamp(line) else { return .None }
+                normalized.push("${key}:${ics_basic(stamp.date)}T${stamp.time.replace(":", "")}00\n")
+                zoned = true
+                continue
+            }
+        }
+        normalized.push("${line}\n")
+    }
+    if timezone || (zoned && recurring) { return .None }
+    decode_ics(normalized)
+}
+
+test "External iCalendar converts a UTC timestamp and rejects zoned recurrence" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let prefix = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:utc\nSUMMARY:Meeting\n"
+        let suffix = "END:VEVENT\nEND:VCALENDAR\n"
+        let .Some(events) = decode_external_ics("${prefix}DTSTART:20261222T110000Z\n${suffix}") else { assert false; return }
+        assert events.len() == 1
+        assert events[0].title == "Meeting"
+        assert decode_external_ics("${prefix}DTSTART:20261222T110000Z\nRRULE:FREQ=DAILY\n${suffix}").is_none()
+    }
 }

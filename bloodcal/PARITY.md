@@ -1,29 +1,26 @@
-# Standalone BloodCal compared with OmaCal 6.20.0
+# OmaCal 6.20.0 feature coverage
 
-The Linux installation includes a native Blood window and a Full Calendar window built from the fork's Rust, Tauri and Svelte sources. The latter supplies the provider clients, sync loop, database, desktop services and original calendar interactions. Neither window invokes an installed OmaCal. Full Calendar opens with `bloodcal full` or **G**, then **Enter**. In the native window **G**, then **C** toggles connected data.
+BloodCal runs independently on Linux. **Full parity remains open.** This checklist distinguishes software implemented here from workflows verified with a live provider. The previous hybrid branch remains available for reference.
 
-| Workflow | Native Blood window | Full Calendar |
+| Area | Working in this branch | Remaining differences or checks |
 | --- | --- | --- |
-| Calendar views | Day, week, month, year, big year, upcoming list | Original views, keyboard navigation, gestures, scaling and zoom |
-| Event editing | Quick entry, single-day forms, drag moves, limited connected edits | Multi-day and time-zone editing, resizing, guests, conferences and original recurrence scopes |
-| Recurrence | Four frequencies, end dates, exceptions and whole-series local changes | Original series editor and provider-specific recurrence behavior |
-| Tasks | Dated local tasks and linked task completion | On-device lists and CalDAV tasks, including undated tasks |
-| Search | Selected year, location and CLI filters | Original search across synced data |
-| Accounts | Shows connected data and offers connected destinations | Google, iCloud, CalDAV, WebCal, system keyring and sync |
-| Invitations | Guest details, meeting links and confirmed single replies | Invitations, changed meetings, declines and guest notifications |
-| Reminders | Local notifications while open | Account notifications, snooze, tray and login startup |
-| Files | Limited local iCalendar import and export, manual HTTPS feed refresh | Original calendar import, export and subscriptions |
-| Desktop | Vulkan renderer and local CLI | Full CLI, weather, themes, tray and optional Omarchy widget |
-
-## Differences and limits
-
-- Local Blood JSON items and Full Calendar's database are separate. Connecting shows the engine's items in the native window. A local JSON event is never silently copied to a provider. The native editor intentionally limits remote modifications. Use Full Calendar for advanced operations.
-- The full feature set uses a second executable and a WebKit process tree. The earlier native-only [benchmark](PROFILE.md) does not include them.
-- The standalone build has its own application ID, data, IPC, keyring service, Google credentials and agent skill. Existing OmaCal sessions are not reused. Source builds require a Google desktop OAuth client for Google sign-in. See the [setup instructions](README.md).
-- The Omarchy widget is installed by explicit request. The upstream release checker and self-updater are disabled so an OmaCal release cannot replace BloodCal. Rebuild and reinstall to update. This branch provides a Linux installer. Signed release bundles and macOS support are outside the verified build.
+| Calendar | Day, week, month, year, big year, 90-day list, search, command palette, quick entry and drag preview | Resize handles, gesture and zoom behavior, custom week starts and a second time zone |
+| Events | Multi-day spans, local exceptions, daily, weekday, weekly, monthly and yearly patterns, intervals, selected weekdays, counts and end dates | Full recurrence grammar and time-zone editing |
+| Series changes | Local single, following and entire series edits, Google instance edits | Google series splitting, edits to complex or recurring DAV objects |
+| Tasks | Local tasks, completion, timed and date-only entries, CalDAV VTODO and writable list destinations | Multiple named local lists, undated local tasks and automatic advancement of remote repeating tasks |
+| Google | Desktop OAuth with PKCE, selected calendars, paging, offline cache, conditional writes, guests, Meet creation and replies | Requires a desktop client JSON. Sync covers roughly one year back and two ahead. Live consent, invitations, conference creation and writes still need verification |
+| DAV | One CalDAV or iCloud account, discovery, sync, conditional event and task writes, IANA time conversion | Multiple DAV accounts, server-specific scheduling, real iCloud and production DAV interoperability |
+| Invitations | Unanswered Google count and inbox, attendee details, meeting links and confirmation before responding | Change history, reschedules, cancellations, decline tracking, persistent invitation notifications and background replies |
+| Files and feeds | Local ICS import and export, read-only HTTPS WebCal, UTC and named zones on simple items | Unsupported rules, custom zones and files combining zoned dates with recurrence can be rejected. Check a feed before relying on it |
+| Reminders | Local notifications while open, optional user timer, five-minute catch-up, retry and duplicate suppression | Snoozing, provider alarms and longer offline recovery |
+| Sync | Cached reads, explicit sync, optional timer and stale revision checks | A durable offline write queue, automatic conflict resolution and nonblocking sync in the window |
+| Desktop | EGL/GLES, themes, tray, optional Omarchy upcoming events widget, cached weather in Celsius | Widget task list and full popup, weather settings, macOS, update distribution and package integration |
+| CLI | Opt-in Codex skill, local JSON commands, provider IDs for writes, RSVP, tasks and feed management | Original command and JSON compatibility, automatic agent skill installation across multiple tools and migration from existing databases |
 
 ## Evidence
 
-Run `./build-engine --test` after building to exercise the shared Rust libraries and standalone configuration. The [desktop test](test-standalone) installs into a temporary prefix, uses private Wayland and D-Bus sessions, and puts a failing omacal command on PATH. It checks the credential importer, agent skill isolation, independent database, native connection preference, engine launch, a synthetic event, and task creation through the running engine's IPC socket. The installed files run outside the source tree.
-
-The feature table identifies the implementation available in each window. It is not a claim of exhaustive end-to-end parity. Live provider sign-in, account writes, invitations, login startup, desktop notifications and widget installation have not been exercised on a real account or desktop.
+- The native build runs the Blood test suite. The command suites exercise stable identifiers, recurrence splitting, corrupted storage, transfer and cache preservation.
+- The Google suite uses a real loopback callback with a test browser, keyring and HTTP responses. It checks successful and failed sync, write notification parameters, responses and logout. It sends nothing to Google.
+- The DAV suite uses a local HTTP server to test authentication, discovery, timezone conversion, task completion and conditional writes. It exercises the compiled CLI and rejects a stale delete.
+- The isolated desktop suite checks the native window and tray with failing substitutes for the old engine and OmaCal. It does not exercise every control.
+- The [M1 Max measurements](PROFILE.md) cover a local month calendar. They exclude active accounts, tray, widget, reminders running in a separate process and background sync.

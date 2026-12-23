@@ -12,7 +12,7 @@ binary = Path("run-linux").resolve()
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
     env = dict(os.environ, XDG_DATA_HOME=str(root / "original"),
-               PATH=f"{root}:{os.environ['PATH']}")
+               PATH=f"{root}:{os.environ['PATH']}", TZ="UTC")
 
     def run(*args, status=0):
         p = subprocess.run([binary, *args], cwd=root, env=env, capture_output=True, text=True)
@@ -48,5 +48,23 @@ with TemporaryDirectory() as tmp:
     assert len(run("list").splitlines()) == 2
     run("unsubscribe", "Team")
     assert "No WebCal subscriptions" in run("subscriptions")
+
+    external = ("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:external-utc\n"
+                "SUMMARY:UTC meeting\nDTSTART:20261222T110000Z\nDTEND:20261222T120000Z\n"
+                "END:VEVENT\nEND:VCALENDAR\n")
+    feed.write_text(external)
+    run("import", feed.name)
+    zoned = ("BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:external-zone\n"
+             "SUMMARY:New York meeting\nDTSTART;TZID=America/New_York:20261222T090000\n"
+             "DTEND;TZID=America/New_York:20261222T100000\nEND:VEVENT\nEND:VCALENDAR\n")
+    feed.write_text(zoned)
+    run("subscribe", "Zoned", "https://calendar.example.test/zoned")
+    rows = json.loads(run("events", "list", "--from", "2026-12-22", "--to", "2026-12-23", "--json"))["data"]
+    assert {(r["title"], r["time"]) for r in rows} >= {("UTC meeting", "11:00"), ("New York meeting", "14:00")}
+    feed.write_text(zoned.replace("END:VEVENT", "RRULE:FREQ=WEEKLY\nEND:VEVENT"))
+    run("import", feed.name, status=1)
+    before = cache.read_bytes()
+    run("sync", status=4)
+    assert cache.read_bytes() == before
 print("Calendar transfer tests passed")
 PY

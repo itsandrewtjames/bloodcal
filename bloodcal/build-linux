@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-export PATH="$HOME/.blood/bin:$HOME/.local/opt/bloodcal/usr/bin:$PATH"
-prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
-export LD_LIBRARY_PATH="$prefix/usr/lib:$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+toolchain="$HOME/.local/opt/bloodcal/usr"
+export PATH="$HOME/.blood/bin:$toolchain/bin:$PATH"
+export LD_LIBRARY_PATH="$toolchain/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 blood check
-# Blood 0.0.19's external FFI compiler rejects the Linux UI host's ELF
-# library declarations. Stage the pinned sources with the UI host manifest.
 out="$PWD/bloodcal"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -18,17 +16,16 @@ while read -r hash path; do
     cp -R ".blood/pkgs/$hash/." "$stage/$path/"
     chmod -R u+w "$stage/$path"
 done < <(awk -F'"' '/hash:/ { hash=substr($2,8) } /path:/ { print hash,$2 }' package.lock)
+sed -n '/^    ffi:/,/^    } }/p' "$stage/pkg/ui/package.blood" > "$stage/ffi"
+sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["\."|include_dirs: ["pkg/ui"|; s|"pkg/ui/linux/wgpu_linux.c"|"pkg/ui/linux/native_linux.c"|; s|"optional=wgpu_native"|"EGL", "GLESv2", "wayland-egl"|; s|"-std=c23", "-I/usr/include/freetype2"|"-std=c23", "-DUI_LINUX_HAS_WGPU=1", "-I/usr/include/freetype2"|' "$stage/ffi"
+# Blood's loopback OAuth listener uses the system socket ABI.
+symbols=$(sed -n 's/.*Ffi { symbols: \[\(.*\)\] }.*/\1/p' package.blood)
+sed -i "s/symbols: \[/&$symbols, /" "$stage/ffi"
+cp graphics/native.c "$stage/pkg/ui/linux/native_linux.c"
+cp graphics/{shaders.h,common.glsl,vertex.glsl,fragment.glsl} "$stage/pkg/ui/linux/"
+find "$stage/pkg" "$stage/app" -name package.blood -delete
+{ echo 'Package { name: "bloodcal", entry: "bloodcal.main"'; cat "$stage/ffi"; echo '}'; } > "$stage/package.blood"
+find "$stage/pkg" -name '*_tests.blood' -delete
 cd "$stage"
-# Build as one package with the UI host's FFI declarations.
-sed -n '/^    ffi:/,/^    } }/p' pkg/ui/package.blood >ffi
-sed -i 's|"linux/|"pkg/ui/linux/|g; s|"linux"|"pkg/ui/linux"|g; s|"mac"|"pkg/ui/mac"|g; s|include_dirs: \["."|include_dirs: ["pkg/ui"|' ffi
-mkdir lib
-cp "$prefix/lib/libwgpu_native.so" lib/
-sed -i 's@-L/usr/local/lib@-Llib@g' ffi
-find pkg app -name package.blood -delete
-{ echo 'Package { name: "bloodcal", entry: "bloodcal.main"'; cat ffi; echo '}'; } >package.blood
-find pkg -name "*_tests.blood" -delete
 blood test -k bloodcal
-cp -R "$prefix/include/webgpu" pkg/ui/
-patch -p1 <"$(dirname "$out")/apple-gpu.patch"
 blood --db "$stage/gpu-store" build bloodcal.main -o "$out"

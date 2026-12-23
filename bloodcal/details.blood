@@ -1,14 +1,5 @@
 namespace bloodcal
 
-@derive(std.Json)
-struct DisplayDetail {
-    description: Option<str>, guests: Vec<BridgeGuest>, organizer: bool,
-    recurring: bool, conference: Option<str>
-}
-
-@derive(std.Json)
-struct DisplayDetails { ok: bool, data: DisplayDetail }
-
 fn safe_meeting_url(url: str) -> bool {
     if !url.starts_with("https://") || url.len() <= 8 { return false }
     let authority = true
@@ -28,45 +19,6 @@ fn safe_meeting_url(url: str) -> bool {
         }
     }
     host_chars > 0
-}
-
-fn display_detail_event(event: Event, detail: DisplayDetail) -> Event {
-    let result = event.clone()
-    let lines = Vec.new<str>()
-    if detail.description is .Some(desc) { if !desc.is_empty() { lines.push(desc.clone()) } }
-    let self_count: u64 = 0
-    for guest in detail.guests {
-        if guest.isSelf { self_count += 1 }
-        let name = guest.name ?? guest.email
-        let self_label = if guest.isSelf { " (you)" } else { "" }
-        lines.push("${name} <${guest.email}>${self_label} · ${guest.response}")
-    }
-    result.notes = std.text.join(lines, "\n")
-    result.can_edit = detail.organizer && detail.guests.is_empty() && !event.all_day
-    result.can_reply = !detail.organizer && !detail.recurring && self_count == 1
-    result.meeting = ""
-    if detail.conference is .Some(url) { if safe_meeting_url(url) { result.meeting = url.clone() } }
-    result
-}
-
-pub fn load_details(event: Event) -> Event needs { std.sys.Process, std.sys.Env } {
-    let result = event.clone()
-    result.can_edit = false
-    result.can_reply = false
-    result.meeting = ""
-    if !event.remote { return result }
-    if event.task {
-        let .Some(id) = linked_task_id(event.id) else { return result }
-        let .Some(rows) = linked_task_rows() else { return result }
-        for row in rows { if "${row.id}" == id { result.can_edit = row.canWrite; break } }
-        return result
-    }
-    if !bridge_occurrence_exists(event.id) { return result }
-    let .Some(parts) = bridge_identity(event.id) else { return result }
-    let raw = bridge_command(["events", "show", parts[1].clone()]) ?? ""
-    let detail = try { std.json.decode<DisplayDetails>(raw)? } catch { _ => return result }
-    if !detail.ok { return result }
-    display_detail_event(result, detail.data)
 }
 
 fn draw_details(s: State, mut v: ui.View<Msg>) {
@@ -93,6 +45,7 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
                 v.text("when", if e.task && day_no(e.date) == 0 { "No due date" } else { "${std.time.format_date(e.date)}  ${time}" }, body)
                 if !e.calendar.is_empty() { v.text("calendar-label", if e.task { "List" } else { "Calendar" }, label); v.text("calendar", e.calendar, body) }
                 if !e.location.is_empty() { v.text("location-label", "Location", label); v.text("location", e.location, body) }
+                if !e.guests.is_empty() { v.text_box("guests", e.guests, .Fill, .Hug, body) }
                 if !e.notes.is_empty() { v.text("notes-label", "Notes and guests", label); v.text_box("notes", e.notes, .Fill, .Hug, body) }
                 if safe_meeting_url(e.meeting) {
                     v.button_box("join", "Join meeting", .Hug, .Hug, active, .Join(e.meeting.clone()))
@@ -107,7 +60,7 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.row("details-actions", ui.Box { gap: 8.0 }) { mut v =>
-                if e.can_edit && !e.task { v.button_box("edit", "Edit", .Hug, .Hug, active, .EditLinked) }
+                if e.can_edit { v.button_box("edit", "Edit", .Hug, .Hug, active, .EditLinked) }
                 if e.task && e.remote && e.can_edit {
                     v.button_box("toggle", if e.done { "Reopen task" } else { "Complete task" }, .Hug, .Hug, active, .Toggle(s.selected))
                 }

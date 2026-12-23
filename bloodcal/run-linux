@@ -1,49 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here="$(dirname "$(readlink -f "$0")")"
-app="$here/bloodcal"
-export BLOODCAL_ENGINE="$here/bloodcal-engine"
-export BLOODCAL_OPEN_ENGINE="$here/open-engine"
-case ${1:-} in
-    engine|full)
-        if [[ ! -x $BLOODCAL_ENGINE ]]; then
-            echo "BloodCal engine missing. Run $here/build-engine in the source checkout." >&2
-            exit 127
-        fi
-        shift
-        exec "$BLOODCAL_ENGINE" "$@"
-        ;;
-    google-client) shift; exec "$here/google-client" "$@" ;;
-esac
-prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
-export LD_LIBRARY_PATH="$here/lib:$prefix/lib:$prefix/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-# Only override Vulkan selection for the Aurora driver on Apple silicon.
-# Respect caller-provided Vulkan driver selections and leave CLI calls alone.
-if (( $# )); then exec "$app" "$@"; fi
-apple=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
-software="$prefix/usr/share/vulkan/icd.d/lvp_icd.json"
+umask 077
+if [[ ${1:-} == skill ]]; then
+    [[ $# == 2 && $2 == install ]] || { echo 'Usage: bloodcal skill install' >&2; exit 2; }
+    target="${CODEX_HOME:-$HOME/.codex}/skills"
+    mkdir -p "$target"
+    source_dir="$here/skills/bloodcal"
+    [[ -r $source_dir/SKILL.md ]] || exit 1
+    if [[ $(readlink "$target/bloodcal" || true) != "$source_dir" ]]; then
+        ln -sT "$source_dir" "$target/bloodcal"
+    fi
+    printf 'BloodCal skill available at %s/bloodcal\n' "$target"
+    exit 0
+fi
+if [[ ${1:-} == tray ]]; then
+    export PATH="$here:$PATH"
+    exec "$here/bloodcal-tray"
+fi
 case ${BLOODCAL_RENDERER:-auto} in
-    auto)
-        if [[ -n ${VK_DRIVER_FILES:-} || -n ${VK_ICD_FILENAMES:-} ]]; then
-            exec "$app"
-        fi
-        if [[ -r $apple ]] && grep -qs '^DRIVER=aurora$' /sys/class/drm/renderD*/device/uevent; then
-            export BLOODCAL_APPLE_GPU=1 VK_DRIVER_FILES="$apple"
-        fi
-        if [[ ! -r $software ]]; then exec "$app"; fi
-        # ui.run returns 2 when opening the native window fails.
-        "$app" && exit 0 || status=$?
-        if (( status != 2 )); then exit "$status"; fi
-        echo 'BloodCal could not open a GPU window. Retrying with software Vulkan.' >&2
-        ;;
-    apple)
-        export BLOODCAL_APPLE_GPU=1 VK_DRIVER_FILES="$apple"
-        exec "$app"
-        ;;
-    software) ;;
-    *) echo 'BLOODCAL_RENDERER must be auto, apple or software' >&2; exit 2 ;;
+    auto) ;;
+    software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
+    *) echo 'BLOODCAL_RENDERER must be auto or software' >&2; exit 2 ;;
 esac
-unset BLOODCAL_APPLE_GPU
-export VK_DRIVER_FILES="$software"
-exec "$app"
+exec "$here/bloodcal" "$@"

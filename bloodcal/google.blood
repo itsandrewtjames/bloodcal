@@ -1,0 +1,894 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct GoogleStore {
+    client_id: str = "", client_secret: str = "", keyring: bool = false, accounts: Vec<GoogleAccount> = []
+}
+
+@derive(std.Json)
+struct GoogleSecrets { client_secret: str, accounts: Vec<GoogleAccountSecret> }
+
+@derive(std.Json)
+struct GoogleAccountSecret { email: str, access_token: str, refresh_token: str }
+
+@derive(std.Json)
+struct GoogleAccount {
+    email: str, access_token: str, refresh_token: str, expires_at: i64,
+    calendars: Vec<GoogleCalendar> = []
+}
+
+@derive(std.Json)
+struct GoogleCalendar {
+    id: str, summary: str, accessRole: str, backgroundColor: Option<str> = .None,
+    selected: bool = true, primary: bool = false, events: Vec<GoogleEvent> = []
+}
+
+@derive(std.Json)
+struct GoogleTime {
+    date: Option<str> = .None, dateTime: Option<str> = .None, timeZone: Option<str> = .None
+}
+
+@derive(std.Json)
+struct GoogleGuest {
+    email: str, responseStatus: Option<str> = .None, r#self: bool = false
+}
+
+@derive(std.Json)
+struct GoogleEvent {
+    id: str, summary: Option<str> = .None, description: Option<str> = .None,
+    location: Option<str> = .None, start: Option<GoogleTime> = .None,
+    end: Option<GoogleTime> = .None, etag: Option<str> = .None,
+    status: Option<str> = .None, attendees: Vec<GoogleGuest> = [], organizer: Option<GoogleGuest> = .None,
+    hangoutLink: Option<str> = .None, recurringEventId: Option<str> = .None
+}
+
+@derive(std.Json)
+struct GoogleCalendarPage { items: Vec<GoogleCalendar> = [], nextPageToken: Option<str> = .None }
+
+@derive(std.Json)
+struct GoogleEventPage { items: Vec<GoogleEvent> = [], nextPageToken: Option<str> = .None }
+
+@derive(std.Json)
+struct GoogleToken {
+    access_token: str, refresh_token: Option<str> = .None, expires_in: i64
+}
+
+@derive(std.Json)
+struct GoogleClient { installed: GoogleInstalled }
+
+@derive(std.Json)
+struct GoogleInstalled { client_id: str, client_secret: str }
+
+fn google_dir(dir: str) -> str { std.path.join(dir, "google") }
+fn google_path(dir: str) -> str { std.path.join(google_dir(dir), "accounts.json") }
+
+fn google_load(dir: str) -> Option<GoogleStore> needs { std.sys.Fs } {
+    let private_dir = try {
+        let st = std.sys.Fs.lstat(google_dir(dir))?
+        st.mode / 4096 == 4 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_dir { return .None }
+    let private_file = try {
+        let st = std.sys.Fs.lstat(google_path(dir))?
+        st.mode / 4096 == 8 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_file { return .None }
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(google_path(dir), 67108864)?.to_str()?
+        .Some(std.json.decode<GoogleStore>(raw)?)
+    } catch { _ => .None }
+}
+
+fn google_lock(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if !ensure_data_dir(dir) || !ensure_data_dir(google_dir(dir)) { return .None }
+    let private_dir = try {
+        let st = std.sys.Fs.lstat(google_dir(dir))?
+        st.mode / 4096 == 4 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_dir { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(google_dir(dir), "accounts.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return .None }
+    let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !locked { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+fn google_keyring_read(dir: str) -> Option<GoogleSecrets> needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["lookup", "application", "bloodcal", "google-store", dir.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 10000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    if result.timed_out || !(result.status is .Code { code: 0 }) { return .None }
+    try { .Some(std.json.decode<GoogleSecrets>(result.stdout.trim())?) } catch { _ => .None }
+}
+
+fn google_keyring_write(dir: str, secrets: GoogleSecrets) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("secret-tool")
+    for arg in ["store", "--label=BloodCal Google Calendar", "application", "bloodcal", "google-store", dir.clone()] {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    std.sys.timeout(mut cmd, 10000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return false }
+    let wrote = try { child.write_all(std.bytes.of_str(std.json.encode(secrets)))?; true } catch { _ => false }
+    child.close_stdin()
+    let result = try { child.close()? } catch { _ => return false }
+    wrote && !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+fn google_auth_load(dir: str) -> Option<GoogleStore> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(store) = google_load(dir) else { return .None }
+    if !store.keyring { return .Some(store) }
+    let .Some(secrets) = google_keyring_read(dir) else { return .None }
+    let accounts = Vec.new<GoogleAccount>()
+    for account in store.accounts {
+        let secret: Option<GoogleAccountSecret> = .None
+        for item in secrets.accounts { if item.email == account.email { secret = .Some(item.clone()); break } }
+        let .Some(item) = secret else { return .None }
+        accounts.push(GoogleAccount { access_token: item.access_token, refresh_token: item.refresh_token, ..account.clone() })
+    }
+    .Some(GoogleStore { client_secret: secrets.client_secret, accounts: accounts, ..store.clone() })
+}
+
+fn google_store(dir: str, store: GoogleStore) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !ensure_data_dir(dir) || !ensure_data_dir(google_dir(dir)) { return false }
+    let private_dir = try {
+        let st = std.sys.Fs.lstat(google_dir(dir))?
+        st.mode / 4096 == 4 && st.mode % 64 == 0
+    } catch { _ => false }
+    if !private_dir { return false }
+    let disk = store.clone()
+    if store.keyring {
+        let secrets = Vec.new<GoogleAccountSecret>()
+        let accounts = Vec.new<GoogleAccount>()
+        for account in store.accounts {
+            secrets.push(GoogleAccountSecret { email: account.email.clone(), access_token: account.access_token.clone(), refresh_token: account.refresh_token.clone() })
+            accounts.push(GoogleAccount { access_token: "", refresh_token: "", ..account.clone() })
+        }
+        if !google_keyring_write(dir, GoogleSecrets { client_secret: store.client_secret.clone(), accounts: secrets }) { return false }
+        disk.client_secret = ""
+        disk.accounts = accounts
+    }
+    let raw = std.json.encode(disk)
+    if raw.len() > 67108864 { return false }
+    let written = try { std.sys.Fs.write_atomic(google_path(dir), std.bytes.of_str(raw))?; true } catch { _ => false }
+    if !written { return false }
+    let cmd = std.sys.command("chmod")
+    for arg in ["600", "--", google_path(dir)] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 3000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !result.timed_out && (result.status is .Code { code: 0 })
+}
+
+pub fn google_ready() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return false }
+    let .Some(store) = google_load(dir) else { return false }
+    !store.accounts.is_empty()
+}
+
+fn google_slice(s: str, start: u64, end: u64) -> Option<str> {
+    if start > end || end > s.len() || !s.is_char_boundary(start) || !s.is_char_boundary(end) { return .None }
+    .Some(s[start..end].clone())
+}
+
+fn google_hex(n: u8) -> str {
+    let chars = "0123456789ABCDEF"
+    let hi = n.to_u64() / 16
+    let lo = n.to_u64() % 16
+    "${chars[hi..hi+1]}${chars[lo..lo+1]}"
+}
+
+fn google_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+           (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95 || c == 126 {
+            let bytes = std.bytes.of_str(s)
+            out.push(std.bytes.to_str(bytes[i..i+1]) ?? "")
+        } else {
+            out.push("%")
+            out.push(google_hex(c))
+        }
+    }
+    out
+}
+
+fn google_safe_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 8192 { return false }
+    for i in 0..s.len() { if s.byte(i) < 33 || s.byte(i) > 126 { return false } }
+    true
+}
+
+fn google_http(method: str, url: str, bearer: str, body: str, etag: str, form: bool) -> Option<str> needs { std.sys.Process } {
+    if !url.starts_with("https://www.googleapis.com/") && url != "https://oauth2.googleapis.com/token" { return .None }
+    if !bearer.is_empty() && !google_safe_token(bearer) { return .None }
+    if !etag.is_empty() && !google_safe_token(etag) { return .None }
+    let config = "url = ${std.json.encode(url)}\nrequest = ${std.json.encode(method)}\nsilent\nshow-error\nfail-with-body\nmax-time = 30\nwrite-out = \"\\n%{http_code}\"\n"
+    if !bearer.is_empty() { config.push("header = ${std.json.encode("Authorization: Bearer ${bearer}")}\n") }
+    if !etag.is_empty() { config.push("header = ${std.json.encode("If-Match: ${etag}")}\n") }
+    if !body.is_empty() {
+        config.push("header = ${std.json.encode(if form { "Content-Type: application/x-www-form-urlencoded" } else { "Content-Type: application/json" })}\n")
+        config.push("data-binary = ${std.json.encode(body)}\n")
+    }
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--proto", "=https", "--config", "-"] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 35000000000)
+    let child = try { std.sys.spawn_stdin(cmd)? } catch { _ => return .None }
+    let wrote = try { child.write_all(std.bytes.of_str(config))?; true } catch { _ => false }
+    child.close_stdin()
+    let out = try { child.close()? } catch { _ => return .None }
+    if !wrote || out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    let raw = out.stdout
+    if raw.len() < 4 { return .None }
+    let end = raw.len() - 4
+    if raw.byte(end) != 10 || raw.byte(end+1) != 50 { return .None }
+    .Some(raw[0..end].clone())
+}
+
+fn google_token_request(body: str) -> Option<GoogleToken> needs { std.sys.Process } {
+    let .Some(raw) = google_http("POST", "https://oauth2.googleapis.com/token", "", body, "", true) else { return .None }
+    try { .Some(std.json.decode<GoogleToken>(raw)?) } catch { _ => .None }
+}
+
+fn google_now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000000 }
+
+fn google_refresh(store: GoogleStore, account: GoogleAccount) -> Option<GoogleAccount> needs { std.sys.Process, std.sys.Clock } {
+    if account.expires_at > google_now() + 60 && google_safe_token(account.access_token) { return .Some(account.clone()) }
+    let body = "client_id=${google_escape(store.client_id)}&client_secret=${google_escape(store.client_secret)}&refresh_token=${google_escape(account.refresh_token)}&grant_type=refresh_token"
+    let .Some(token) = google_token_request(body) else { return .None }
+    let updated = account.clone()
+    updated.access_token = token.access_token.clone()
+    updated.expires_at = google_now() + token.expires_in
+    if token.refresh_token is .Some(rt) { updated.refresh_token = rt.clone() }
+    .Some(updated)
+}
+
+fn google_event_view(row: GoogleEvent, cal: GoogleCalendar, email: str) -> Option<Event> {
+    if (row.status ?? "") == "cancelled" { return .None }
+    let .Some(start) = row.start else { return .None }
+    let day = start.date.clone() ?? (start.dateTime.clone() ?? "")
+    let ds = google_slice(day, 0, 10) ?? ""
+    let date = try { std.time.parse_date(ds)? } catch { _ => return .None }
+    let all_day = start.date.is_some()
+    let end = row.end ?? GoogleTime {}
+    let endstr = end.dateTime ?? ""
+    let attendees = Vec.new<str>()
+    let reply = false
+    let pending = false
+    let organizer = false
+    if row.organizer is .Some(owner) { organizer = owner.r#self }
+    for guest in row.attendees {
+        attendees.push(guest.email.clone())
+        if guest.r#self {
+            reply = !organizer
+            if !organizer && (guest.responseStatus ?? "needsAction") == "needsAction" { pending = true }
+        }
+    }
+    let last_date = ""
+    if all_day {
+        if end.date is .Some(exclusive) {
+            let parsed = try { std.time.parse_date(exclusive)? } catch { _ => return .None }
+            let last = std.time.add_days(parsed, -1)
+            if std.time.days_from_civil(last) < std.time.days_from_civil(date) { return .None }
+            if std.time.days_from_civil(last) != std.time.days_from_civil(date) { last_date = std.time.format_date(last) }
+        }
+    } else {
+        let ds_end = google_slice(endstr, 0, 10) ?? ""
+        if !ds_end.is_empty() && ds_end != ds {
+            let _ = try { std.time.parse_date(ds_end)?; true } catch { _ => return .None }
+            last_date = ds_end
+        }
+    }
+    let description = row.description.clone() ?? ""
+    let role = cal.accessRole == "owner" || cal.accessRole == "writer"
+    .Some(Event {
+        date: date, title: row.summary.clone() ?? "(No title)", time: if all_day { "" } else { google_slice(day, 11, 16) ?? "" },
+        end_time: google_slice(endstr, 11, 16) ?? "", end_date: last_date, all_day: all_day,
+        calendar: cal.summary.clone(), color: cal.backgroundColor.clone() ?? "",
+        id: "google:${google_escape(email)}:${google_escape(cal.id)}:${google_escape(row.id)}:${google_escape(row.etag ?? "")}",
+        location: row.location.clone() ?? "", notes: description, guests: std.text.join(attendees, ", "),
+        repeat: if row.recurringEventId.is_some() { "repeating" } else { "" },
+        remote: true, can_edit: role && !(row.etag ?? "").is_empty(), read_only: !role || (row.etag ?? "").is_empty(), can_reply: reply && !(row.etag ?? "").is_empty(), pending_reply: pending && !(row.etag ?? "").is_empty(),
+        meeting: row.hangoutLink.clone() ?? ""
+    })
+}
+
+pub fn google_events() -> Vec<Event> needs { std.sys.Fs, std.sys.Env } {
+    let events = Vec.new<Event>()
+    let .Some(dir) = data_dir() else { return events }
+    let .Some(store) = google_load(dir) else { return events }
+    for account in store.accounts {
+        for cal in account.calendars {
+            if !cal.selected { continue }
+            for row in cal.events {
+                if google_event_view(row, cal, account.email) is .Some(event) { events.push(event) }
+            }
+        }
+    }
+    events
+}
+
+pub fn google_destinations() -> Vec<Destination> needs { std.sys.Fs, std.sys.Env } {
+    let result = Vec.new<Destination>()
+    let .Some(dir) = data_dir() else { return result }
+    let .Some(store) = google_load(dir) else { return result }
+    for account in store.accounts {
+        for cal in account.calendars {
+            if cal.selected && (cal.accessRole == "owner" || cal.accessRole == "writer") {
+                result.push(Destination {
+                    id: "google:${google_escape(account.email)}:${google_escape(cal.id)}",
+                    summary: "Google · ${cal.summary} · ${account.email}"
+                })
+            }
+        }
+    }
+    result
+}
+
+fn google_unhex(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { return .Some(c - 48) }
+    if c >= 65 && c <= 70 { return .Some(c - 55) }
+    if c >= 97 && c <= 102 { return .Some(c - 87) }
+    .None
+}
+
+fn google_unescape(s: str) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 37 {
+            if i + 2 >= s.len() { return .None }
+            let .Some(a) = google_unhex(s.byte(i+1)) else { return .None }
+            let .Some(b) = google_unhex(s.byte(i+2)) else { return .None }
+            bytes.push_byte(a * 16 + b)
+            i += 3
+        } else { bytes.push_byte(c); i += 1 }
+    }
+    try { .Some(bytes.to_str()?) } catch { _ => .None }
+}
+
+fn google_query(url: str, key: str) -> Option<str> {
+    let parts = std.text.split(url, "?")
+    if parts.len() != 2 { return .None }
+    for item in std.text.split(parts[1], "&") {
+        let pair = std.text.split(item, "=")
+        if pair.len() == 2 && pair[0] == key { return google_unescape(pair[1]) }
+    }
+    .None
+}
+
+fn google_sync_account(account: GoogleAccount) -> Option<GoogleAccount> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let display_zone = google_zone() ?? ""
+    let calendars = Vec.new<GoogleCalendar>()
+    let page = ""
+    let pages = 0u64
+    loop {
+        if pages >= 100 { return .None }
+        pages += 1
+        let url = "https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250"
+        if !page.is_empty() { url.push("&pageToken=${google_escape(page)}") }
+        let .Some(raw) = google_http("GET", url, account.access_token, "", "", false) else { return .None }
+        let result = try { std.json.decode<GoogleCalendarPage>(raw)? } catch { _ => return .None }
+        for cal in result.items {
+            if !cal.selected { continue }
+            if cal.accessRole == "freeBusyReader" { continue }
+            let events = Vec.new<GoogleEvent>()
+            let event_page = ""
+            let event_pages = 0u64
+            let now = bloodcal.calendar.today()
+            let from = std.time.format_date(std.time.add_days(now, -366))
+            let until = std.time.format_date(std.time.add_days(now, 732))
+            loop {
+                if event_pages >= 100 { return .None }
+                event_pages += 1
+                let event_url = "https://www.googleapis.com/calendar/v3/calendars/${google_escape(cal.id)}/events?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=${from}T00%3A00%3A00Z&timeMax=${until}T00%3A00%3A00Z"
+                if !display_zone.is_empty() { event_url.push("&timeZone=${google_escape(display_zone)}") }
+                if !event_page.is_empty() { event_url.push("&pageToken=${google_escape(event_page)}") }
+                let .Some(event_raw) = google_http("GET", event_url, account.access_token, "", "", false) else { return .None }
+                let event_result = try { std.json.decode<GoogleEventPage>(event_raw)? } catch { _ => return .None }
+                for row in event_result.items { events.push(row.clone()) }
+                if (event_result.nextPageToken ?? "").is_empty() { break }
+                if event_page == (event_result.nextPageToken ?? "") { return .None }
+                event_page = event_result.nextPageToken ?? ""
+            }
+            calendars.push(GoogleCalendar { events: events, ..cal.clone() })
+        }
+        if (result.nextPageToken ?? "").is_empty() { break }
+        if page == (result.nextPageToken ?? "") { return .None }
+        page = result.nextPageToken ?? ""
+    }
+    .Some(GoogleAccount { calendars: calendars, ..account.clone() })
+}
+
+fn google_sync(dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(store) = google_auth_load(dir) else { return false }
+    let accounts = Vec.new<GoogleAccount>()
+    for account in store.accounts {
+        let .Some(active) = google_refresh(store, account) else { return false }
+        let .Some(updated) = google_sync_account(active) else { return false }
+        accounts.push(updated)
+    }
+    google_store(dir, GoogleStore { accounts: accounts, ..store.clone() })
+}
+
+fn google_ident(id: str) -> Option<Vec<str>> {
+    let parts = std.text.split(id, ":")
+    if parts.len() != 5 || parts[0] != "google" { return .None }
+    let result = Vec.new<str>()
+    for i in 1..5 {
+        let .Some(part) = google_unescape(parts[i]) else { return .None }
+        if part.is_empty() { return .None }
+        result.push(part)
+    }
+    .Some(result)
+}
+
+fn google_local_ms(d: std.time.Date, t: str) -> Option<i64> needs { std.sys.Clock } {
+    if !valid_time(t) { return .None }
+    let days = std.time.days_from_civil(d)
+    if days < -106750 || days > 106750 { return .None }
+    let h = (t.byte(0) - 48).to_i64() * 10 + (t.byte(1) - 48).to_i64()
+    let m = (t.byte(3) - 48).to_i64() * 10 + (t.byte(4) - 48).to_i64()
+    let civil = days * 1440 + h * 60 + m
+    let guess = civil
+    for _ in 0..3 {
+        if guess < -153722866 || guess > 153722866 { return .None }
+        let stamp = std.time.Timestamp { ns: guess * 60000000000 }
+        let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+        let local = std.time.days_from_civil(dt.date) * 1440 + dt.time.hour.to_i64() * 60 + dt.time.minute.to_i64()
+        if local == civil { return .Some(guess * 60000) }
+        guess += civil - local
+    }
+    .None
+}
+
+fn google_stamp(date: std.time.Date, time: str) -> Option<str> needs { std.sys.Clock } {
+    let .Some(ms) = google_local_ms(date, time) else { return .None }
+    if ms < -9223372036854 || ms > 9223372036854 { return .None }
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 }))
+}
+
+fn google_zone() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    let zone = std.sys.Env.var("TZ") ?? ""
+    if !zone.is_empty() {
+        if google_zone_valid(zone) { return .Some(zone) }
+        return .None
+    }
+    let cmd = std.sys.command("readlink")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, "/etc/localtime")
+    std.sys.timeout(mut cmd, 3000000000)
+    let result = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    let parts = std.text.split(result.stdout.trim(), "/zoneinfo/")
+    if parts.len() != 2 || !google_zone_valid(parts[1]) { return .None }
+    .Some(parts[1].clone())
+}
+
+fn google_zone_valid(zone: str) -> bool {
+    if zone.is_empty() || zone.len() > 128 || zone.contains("..") { return false }
+    for i in 0..zone.len() {
+        let c = zone.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 47 || c == 95 || c == 45 || c == 43) { return false }
+    }
+    true
+}
+
+fn google_rule(e: Event) -> Option<str> needs { std.sys.Clock } {
+    let freq = match e.repeat {
+        "daily" => "DAILY", "weekly" => "WEEKLY", "weekdays" => "WEEKLY",
+        "monthly" => "MONTHLY", "yearly" => "YEARLY", _ => return .None
+    }
+    let rule = "RRULE:FREQ=${freq}"
+    if !e.every.is_empty() {
+        let interval = try { std.num.parse_u64(e.every)? } catch { _ => return .None }
+        if interval == 0 || interval > 999 { return .None }
+        rule.push(";INTERVAL=${interval}")
+    }
+    let days = if e.repeat == "weekdays" { "MO,TU,WE,TH,FR" } else { e.days.clone() }
+    if !days.is_empty() {
+        if freq != "WEEKLY" { return .None }
+        let used = Set.new<str>()
+        for day in std.text.split(days, ",") {
+            if !std.text.split("MO,TU,WE,TH,FR,SA,SU", ",").contains(day) || used.contains(day) { return .None }
+            used.insert(day.clone())
+        }
+        rule.push(";BYDAY=${days};WKST=MO")
+    }
+    if !e.count.is_empty() {
+        let count = try { std.num.parse_u64(e.count)? } catch { _ => return .None }
+        if count == 0 || count > 9999 || !e.until.is_empty() { return .None }
+        rule.push(";COUNT=${count}")
+    }
+    if !e.until.is_empty() {
+        let date = try { std.time.parse_date(e.until)? } catch { _ => return .None }
+        if std.time.days_from_civil(date) < std.time.days_from_civil(e.date) { return .None }
+        if e.all_day { rule.push(";UNTIL=${e.until.replace("-", "")}") }
+        else {
+            let .Some(ms) = google_local_ms(date, "23:59") else { return .None }
+            let stamp = std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 + 59000000000 })
+            rule.push(";UNTIL=${stamp.replace("-", "").replace(":", "")}")
+        }
+    }
+    .Some(rule)
+}
+
+fn google_payload(e: Event, include_guests: bool, create: bool, zone: str) -> Option<str> needs { std.sys.Clock } {
+    if e.title.trim().is_empty() { return .None }
+    let start = ""
+    let end = ""
+    if e.all_day {
+        let last = e.date
+        if !e.end_date.is_empty() {
+            last = try { std.time.parse_date(e.end_date)? } catch { _ => return .None }
+        }
+        if std.time.days_from_civil(last) < std.time.days_from_civil(e.date) { return .None }
+        start = "{\"date\":${std.json.encode(std.time.format_date(e.date))}}"
+        end = "{\"date\":${std.json.encode(std.time.format_date(std.time.add_days(last, 1)))}}"
+    } else {
+        let .Some(a) = google_stamp(e.date, e.time) else { return .None }
+        if e.end_time.is_empty() { return .None }
+        let last = e.date
+        if !e.end_date.is_empty() {
+            last = try { std.time.parse_date(e.end_date)? } catch { _ => return .None }
+        }
+        let .Some(b) = google_stamp(last, e.end_time) else { return .None }
+        let a_ms = google_local_ms(e.date, e.time) ?? 0
+        let b_ms = google_local_ms(last, e.end_time) ?? 0
+        if b_ms <= a_ms { return .None }
+        let recurring = !e.repeat.is_empty() && e.repeat != "repeating"
+        if recurring && !google_zone_valid(zone) { return .None }
+        let tz = if recurring { ",\"timeZone\":${std.json.encode(zone)}" } else { "" }
+        start = "{\"dateTime\":${std.json.encode(a)}${tz}}"
+        end = "{\"dateTime\":${std.json.encode(b)}${tz}}"
+    }
+    let body = "{\"summary\":${std.json.encode(e.title)},\"description\":${std.json.encode(e.notes)},\"location\":${std.json.encode(e.location)},\"start\":${start},\"end\":${end}"
+    if include_guests {
+        let guests = Vec.new<str>()
+        if !e.guests.trim().is_empty() {
+            for guest in std.text.split(e.guests, ",") {
+                let email = guest.trim()
+                if !email.contains("@") || email.contains("\n") || email.contains("\r") { return .None }
+                guests.push("{\"email\":${std.json.encode(email)}}")
+            }
+        }
+        body.push(",\"attendees\":[${std.text.join(guests, ",")}]")
+    }
+    if !e.repeat.is_empty() && e.repeat != "repeating" {
+        let .Some(rule) = google_rule(e) else { return .None }
+        body.push(",\"recurrence\":[${std.json.encode(rule)}]")
+    }
+    if create && e.make_meet {
+        let request_id = "bloodcal-${std.time.wall_ns()}"
+        body.push(",\"conferenceData\":{\"createRequest\":{\"requestId\":${std.json.encode(request_id)},\"conferenceSolutionKey\":{\"type\":\"hangoutsMeet\"}}}")
+    }
+    body.push("}")
+    .Some(body)
+}
+
+fn google_write_locked(action: str, e: Event) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(dir) = data_dir() else { return false }
+    let .Some(store) = google_auth_load(dir) else { return false }
+    let identity: Option<Vec<str>> = if action == "create" { .None } else { google_ident(e.id) }
+    let destination = std.text.split(e.id, ":")
+    if action == "create" && (destination.len() != 3 || destination[0] != "google") { return false }
+    if action != "create" && identity.is_none() { return false }
+    for account in store.accounts {
+        if identity is .Some(parts) {
+            if parts[0] != account.email { continue }
+        } else {
+            if (google_unescape(destination[1]) ?? "") != account.email { continue }
+        }
+        let .Some(active) = google_refresh(store, account) else { return false }
+        for cal in active.calendars {
+            if identity is .Some(parts) {
+                if parts[1] != cal.id { continue }
+            } else {
+                if (google_unescape(destination[2]) ?? "") != cal.id { continue }
+            }
+            let url = "https://www.googleapis.com/calendar/v3/calendars/${google_escape(cal.id)}/events"
+            let method = "POST"
+            let body = ""
+            let etag = ""
+            if action == "create" {
+                if cal.accessRole != "owner" && cal.accessRole != "writer" { return false }
+                body = google_payload(e, true, true, google_zone() ?? "") ?? ""
+                if body.is_empty() { return false }
+            } else {
+                let .Some(parts) = identity else { return false }
+                let row: Option<GoogleEvent> = .None
+                for item in cal.events { if item.id == parts[2] { row = .Some(item.clone()); break } }
+                let .Some(current) = row else { return false }
+                etag = current.etag ?? ""
+                if etag.is_empty() || etag != parts[3] { return false }
+                url.push("/${google_escape(parts[2])}")
+                if action == "yes" || action == "no" || action == "maybe" {
+                    let response = match action { "yes" => "accepted", "no" => "declined", _ => "tentative" }
+                    let guests = Vec.new<str>()
+                    let self_count = 0u64
+                    for guest in current.attendees {
+                        if !guest.r#self { continue }
+                        self_count += 1
+                        guests.push("{\"email\":${std.json.encode(guest.email)},\"responseStatus\":${std.json.encode(response)}}")
+                    }
+                    if self_count != 1 { return false }
+                    method = "PATCH"
+                    body = "{\"attendeesOmitted\":true,\"attendees\":[${std.text.join(guests, ",")}]}"
+                } else {
+                    if cal.accessRole != "owner" && cal.accessRole != "writer" { return false }
+                    if action == "delete" { method = "DELETE" }
+                    else if action == "update" {
+                        method = "PATCH"
+                        let previous = Vec.new<str>()
+                        for guest in current.attendees { previous.push(guest.email.clone()) }
+                        let changed = std.text.join(previous, ", ") != e.guests
+                        body = google_payload(e, changed, false, google_zone() ?? "") ?? ""
+                        if body.is_empty() { return false }
+                    } else { return false }
+                }
+            }
+            let notify = e.notify_guests || action == "yes" || action == "no" || action == "maybe"
+            url.push(if notify { "?sendUpdates=all" } else { "?sendUpdates=none" })
+            if action == "create" && e.make_meet { url.push("&conferenceDataVersion=1") }
+            let result = google_http(method, url, active.access_token, body, etag, false)
+            if result.is_none() { return false }
+            return google_sync(dir)
+        }
+    }
+    false
+}
+
+pub fn google_write(action: str, e: Event) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(dir) = data_dir() else { return false }
+    let .Some(fd) = google_lock(dir) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    google_write_locked(action, e)
+}
+
+fn google_setup(dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?.to_str()? } catch { _ => return false }
+    let client = try { std.json.decode<GoogleClient>(raw)? } catch { _ => return false }
+    if !google_safe_token(client.installed.client_id) || !google_safe_token(client.installed.client_secret) { return false }
+    let store = GoogleStore {}
+    if (try { std.sys.Fs.exists(google_path(dir))? } catch { _ => true }) {
+        let .Some(existing) = google_auth_load(dir) else { return false }
+        store = existing
+    }
+    if !store.accounts.is_empty() && store.client_id != client.installed.client_id { return false }
+    let configured = GoogleStore {
+        client_id: client.installed.client_id, client_secret: client.installed.client_secret, ..store
+    }
+    if configured.accounts.is_empty() && std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS").is_some() {
+        let attempt = GoogleStore { keyring: true, ..configured.clone() }
+        if google_store(dir, attempt) { return true }
+    }
+    google_store(dir, configured)
+}
+
+extern service GoogleSocket {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, addr: i64, len: i64) -> i32 = "accept"
+    fn recv(fd: i32, mut data: [u8], flags: i32) -> i64 = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+struct GoogleListener { fd: i32, port: u64 }
+
+fn google_listener() -> Option<GoogleListener> needs { GoogleSocket, std.sys.Random } {
+    for _ in 0..32 {
+        let port = try { std.rand.below(40000)? } catch { _ => return .None }
+        let port = port + 20000
+        let address = std.bytes.Bytes.new()
+        for b in [2u8, 0u8, (port / 256).to_u8(), (port % 256).to_u8(), 127u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] {
+            address.push_byte(b)
+        }
+        let fd = GoogleSocket.socket(2, 2049, 0)
+        if fd < 0 { return .None }
+        if GoogleSocket.bind(fd, address.view_of()) == 0 && GoogleSocket.listen(fd, 4) == 0 {
+            return .Some(GoogleListener { fd: fd, port: port })
+        }
+        let _ = GoogleSocket.close(fd)
+    }
+    .None
+}
+
+fn google_callback(fd: i32, state: str) -> Option<str> needs { GoogleSocket, std.sys.Clock } {
+    for _ in 0..3000 {
+        let client = GoogleSocket.accept(fd, 0, 0)
+        if client < 0 {
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+            continue
+        }
+        let buf = [0u8; 4096]
+        let n = -1i64
+        for _ in 0..50 {
+            n = GoogleSocket.recv(client, mut buf, 64)
+            if n >= 0 { break }
+            std.time.sleep(std.time.Duration { ns: 100000000 })
+        }
+        let code: Option<str> = .None
+        if n > 0 {
+            let request = try { std.bytes.to_str(buf[0..n.to_u64()])? } catch { _ => "" }
+            let line = std.text.split(request, "\r\n")
+            if !line.is_empty() {
+                let fields = std.text.split(line[0], " ")
+                if fields.len() == 3 && fields[0] == "GET" && fields[1].starts_with("/?") &&
+                   (google_query(fields[1], "state") ?? "") == state {
+                    code = google_query(fields[1], "code")
+                    if code.is_none() && google_query(fields[1], "error").is_some() { code = .Some("") }
+                }
+            }
+        }
+        let response = if code.is_some() {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<p>Google Calendar authorization received. You may close this tab.</p>"
+        } else {
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid authorization response."
+        }
+        let _ = GoogleSocket.send(client, std.bytes.of_str(response), 16384)
+        let _ = GoogleSocket.close(client)
+        if code.is_some() { return code }
+    }
+    .None
+}
+
+fn google_base64url(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let i = 0u64
+    while i < bytes.len() {
+        let a = bytes[i].to_u64()
+        let b = if i + 1 < bytes.len() { bytes[i+1].to_u64() } else { 0 }
+        let c = if i + 2 < bytes.len() { bytes[i+2].to_u64() } else { 0 }
+        let x = a / 4
+        let y = (a % 4) * 16 + b / 16
+        let z = (b % 16) * 4 + c / 64
+        let w = c % 64
+        out.push(alphabet[x..x+1])
+        out.push(alphabet[y..y+1])
+        if i + 1 < bytes.len() { out.push(alphabet[z..z+1]) }
+        if i + 2 < bytes.len() { out.push(alphabet[w..w+1]) }
+        i += 3
+    }
+    out
+}
+
+fn google_login(dir: str) -> bool needs { std.sys.Env, GoogleSocket, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let .Some(store) = google_auth_load(dir) else { return false }
+    if store.client_id.is_empty() || store.client_secret.is_empty() { return false }
+    let n = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
+    let m = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
+    let v1 = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
+    let v2 = try { std.rand.below(10000000000000000000u64)? } catch { _ => return false }
+    let seed = "${n}-${m}-${v1}-${v2}"
+    let verifier = google_base64url(std.crypto.sha256(std.bytes.of_str(seed)))
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    let challenge = google_base64url(digest)
+    let code = ""
+    let redirect = ""
+    {
+        let .Some(listener) = google_listener() else { return false }
+        defer GoogleSocket.close(listener.fd)
+        redirect = "http://127.0.0.1:${listener.port}/"
+        let url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=${google_escape(store.client_id)}&redirect_uri=${google_escape(redirect)}&response_type=code&scope=${google_escape("https://www.googleapis.com/auth/calendar")}&access_type=offline&prompt=consent&state=${n}-${m}&code_challenge=${challenge}&code_challenge_method=S256"
+        output("Open this URL to connect Google Calendar.\n${url}\n")
+        let cmd = std.sys.command("xdg-open")
+        std.sys.arg(mut cmd, url)
+        std.sys.timeout(mut cmd, 5000000000)
+        let _ = try { let result = std.sys.Process.run(cmd)?; !result.timed_out } catch { _ => false }
+        let .Some(received) = google_callback(listener.fd, "${n}-${m}") else { return false }
+        if received.is_empty() { return false }
+        code = received.clone()
+    }
+    let body = "client_id=${google_escape(store.client_id)}&client_secret=${google_escape(store.client_secret)}&code=${google_escape(code)}&redirect_uri=${google_escape(redirect)}&grant_type=authorization_code&code_verifier=${google_escape(verifier)}"
+    let .Some(token) = google_token_request(body) else { return false }
+    let .Some(refresh) = token.refresh_token else { return false }
+    let account = GoogleAccount {
+        email: "", access_token: token.access_token, refresh_token: refresh, expires_at: google_now() + token.expires_in
+    }
+    let .Some(synced) = google_sync_account(account) else { return false }
+    let primary = ""
+    for cal in synced.calendars {
+        if cal.primary { primary = cal.id.clone(); break }
+    }
+    if primary.is_empty() { return false }
+    let accounts = Vec.new<GoogleAccount>()
+    for existing in store.accounts { if existing.email != primary { accounts.push(existing.clone()) } }
+    accounts.push(GoogleAccount { email: primary, ..synced.clone() })
+    google_store(dir, GoogleStore { accounts: accounts, ..store })
+}
+
+pub fn google_authorize() -> u8 needs { GoogleSocket, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let .Some(dir) = data_dir() else { std.sys.Stdio.eprintln("No data directory."); return 1 }
+    let .Some(fd) = google_lock(dir) else { std.sys.Stdio.eprintln("Google Calendar storage is busy or unavailable."); return 1 }
+    defer std.sys.Fs.close_quiet(move fd)
+    if google_login(dir) { output("Google Calendar connected.\n"); return 0 }
+    std.sys.Stdio.eprintln("Google authorization failed. Check client setup, browser access, and network connectivity.")
+    1
+}
+
+fn google_cli_locked(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let .Some(dir) = data_dir() else { std.sys.Stdio.eprintln("No data directory."); return 1 }
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: google setup CLIENT.json | login | sync | accounts | logout EMAIL")
+        return 2
+    }
+    let action = args[1]
+    let ok = false
+    if action == "setup" && args.len() == 3 { ok = google_setup(dir, args[2]) }
+    else if action == "sync" && args.len() == 2 { ok = google_sync(dir) }
+    else if action == "accounts" && args.len() == 2 {
+        let .Some(store) = google_load(dir) else { output("No Google accounts configured.\n"); return 0 }
+        for account in store.accounts { output("${account.email}\n") }
+        return 0
+    } else if action == "logout" && args.len() == 3 {
+        let .Some(store) = google_auth_load(dir) else { return 1 }
+        let accounts = Vec.new<GoogleAccount>()
+        let found = false
+        for account in store.accounts {
+            if account.email == args[2] { found = true } else { accounts.push(account.clone()) }
+        }
+        if found { ok = google_store(dir, GoogleStore { accounts: accounts, ..store }) }
+    } else {
+        std.sys.Stdio.eprintln("Usage: google setup CLIENT.json | login | sync | accounts | logout EMAIL")
+        return 2
+    }
+    if !ok { std.sys.Stdio.eprintln("Google Calendar operation failed. Check setup, authorization, and network access."); return 1 }
+    output("Google Calendar operation completed.\n")
+    0
+}
+
+pub fn google_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if args.len() < 2 || args[1] == "accounts" { return google_cli_locked(args) }
+    let .Some(dir) = data_dir() else { return 1 }
+    let .Some(fd) = google_lock(dir) else { std.sys.Stdio.eprintln("Google Calendar storage is busy or unavailable."); return 1 }
+    defer std.sys.Fs.close_quiet(move fd)
+    google_cli_locked(args)
+}
+
+test "Google event mapping preserves exclusive all-day end and guests" {
+    let raw = r##"{"id":"event123","summary":"Offsite","description":"Bring notes","start":{"date":"2026-12-22"},"end":{"date":"2026-12-25"},"attendees":[{"email":"me@example.com","self":true,"responseStatus":"accepted"}],"etag":"\"v1\""}"##
+    let row = try { std.json.decode<GoogleEvent>(raw)? } catch { _ => { assert false; return } }
+    let cal = GoogleCalendar { id: "work@example.com", summary: "Work", accessRole: "writer" }
+    let .Some(e) = google_event_view(row, cal, "me@example.com") else { assert false; return }
+    assert e.end_date == "2026-12-24"
+    assert e.guests == "me@example.com"
+    assert e.notes == "Bring notes"
+    assert e.can_edit && e.can_reply && !e.pending_reply && e.all_day
+    assert e.id == "google:me%40example.com:work%40example.com:event123:%22v1%22"
+}
+
+test "Only unanswered invitations from another organizer are pending" {
+    let raw = r##"{"id":"invite","etag":"v1","start":{"date":"2026-12-22"},"end":{"date":"2026-12-23"},"organizer":{"email":"other@example.com"},"attendees":[{"email":"me@example.com","self":true,"responseStatus":"needsAction"}]}"##
+    let row = try { std.json.decode<GoogleEvent>(raw)? } catch { _ => { assert false; return } }
+    let cal = GoogleCalendar { id: "me@example.com", summary: "Work", accessRole: "owner" }
+    let .Some(invite) = google_event_view(row, cal, "me@example.com") else { assert false; return }
+    assert invite.pending_reply && invite.can_reply
+    let own = GoogleEvent { organizer: .Some(GoogleGuest { email: "me@example.com", r#self: true }), ..row.clone() }
+    let .Some(organized) = google_event_view(own, cal, "me@example.com") else { assert false; return }
+    assert !organized.pending_reply && !organized.can_reply
+}
+
+test "Google IDs and OAuth queries reject malformed input" {
+    assert google_escape("a+b@example.com") == "a%2Bb%40example.com"
+    assert (google_unescape("a%2Bb%40example.com") ?? "") == "a+b@example.com"
+    assert google_unescape("%2").is_none()
+    assert google_unescape("%GG").is_none()
+    assert google_ident("google:abc").is_none()
+    assert (google_query("http://127.0.0.1:1234/?code=a%2Fb&state=123", "code") ?? "") == "a/b"
+    assert !google_safe_token("bad\r\nHeader: injected")
+}
+
+test "Google invitation payload uses exclusive dates and includes guests" {
+    provide { std.sys.Clock.Live } {
+    let date = try { std.time.parse_date("2026-12-22")? } catch { _ => { assert false; return } }
+    let e = Event { date: date, title: "Offsite", time: "", all_day: true, end_date: "2026-12-24", guests: "a@example.com, b@example.com" }
+    let .Some(body) = google_payload(e, true, true, "") else { assert false; return }
+    assert body.contains("\"date\":\"2026-12-25\"")
+    assert body.contains("\"email\":\"a@example.com\"")
+    assert body.contains("\"email\":\"b@example.com\"")
+    let .Some(update) = google_payload(e, false, false, "") else { assert false; return }
+    assert !update.contains("\"attendees\"")
+    }
+}

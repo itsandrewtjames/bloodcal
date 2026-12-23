@@ -1,0 +1,134 @@
+namespace bloodcal
+
+fn dav_zone_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with("/") || name.ends_with("/") || name.contains("//") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+             c == 47 || c == 95 || c == 45 || c == 43) { return false }
+    }
+    true
+}
+
+fn dav_be(b: [u8], at: u64, size: u64, signed: bool) -> Option<i64> {
+    if size == 0 || size > 8 || at > b.len() || size > b.len() - at { return .None }
+    let n = b[at].to_i64()
+    if signed && n >= 128 { n -= 256 }
+    for i in 1..size {
+        if n > 36028797018963967 || n < -36028797018963968 { return .None }
+        n = n * 256 + b[at + i].to_i64()
+    }
+    .Some(n)
+}
+
+struct DavZoneHeader { times: u64, types: u64, chars: u64, leaps: u64, standard: u64, utc: u64 }
+
+fn dav_zone_header(b: [u8], at: u64) -> Option<DavZoneHeader> {
+    if at > b.len() || b.len() - at < 44 { return .None }
+    if b[at] != 84 || b[at+1] != 90 || b[at+2] != 105 || b[at+3] != 102 { return .None }
+    let utc = dav_be(b, at+20, 4, false) ?? 1000000
+    let standard = dav_be(b, at+24, 4, false) ?? 1000000
+    let leaps = dav_be(b, at+28, 4, false) ?? 1000000
+    let times = dav_be(b, at+32, 4, false) ?? 1000000
+    let types = dav_be(b, at+36, 4, false) ?? 1000000
+    let chars = dav_be(b, at+40, 4, false) ?? 1000000
+    if utc > 256 || standard > 256 || leaps > 10000 || times > 100000 || types < 1 || types > 256 || chars > 65536 { return .None }
+    .Some(DavZoneHeader { times: times.to_u64(), types: types.to_u64(), chars: chars.to_u64(),
+        leaps: leaps.to_u64(), standard: standard.to_u64(), utc: utc.to_u64() })
+}
+
+fn dav_zone_offset_bytes(b: [u8], seconds: i64) -> Option<i64> {
+    let .Some(first) = dav_zone_header(b, 0) else { return .None }
+    let at = 44u64
+    let h = first
+    let width = 4u64
+    if b[4] == 50 || b[4] == 51 || b[4] == 52 {
+        let second_at = 44 + first.times * 5 + first.types * 6 + first.chars + first.leaps * 8 + first.standard + first.utc
+        let .Some(second) = dav_zone_header(b, second_at) else { return .None }
+        h = second
+        at = second_at + 44
+        width = 8
+    }
+    let index_at = at + h.times * width
+    let types_at = index_at + h.times
+    if types_at > b.len() || h.types * 6 > b.len() - types_at { return .None }
+    let chosen = 0u64
+    for i in 0..h.times {
+        let .Some(transition) = dav_be(b, at + i * width, width, true) else { return .None }
+        if transition > seconds { break }
+        chosen = b[index_at + i].to_u64()
+    }
+    if chosen >= h.types { return .None }
+    // The POSIX footer can describe transitions beyond the table. Refuse
+    // future dates when the table no longer establishes the offset.
+    if h.times > 0 {
+        let .Some(final_transition) = dav_be(b, at + (h.times - 1) * width, width, true) else { return .None }
+        if seconds > final_transition {
+            let footer = types_at + h.types * 6 + h.chars + h.leaps * (width + 4) + h.standard + h.utc
+            if footer >= b.len() { return .None }
+            for j in footer..b.len() { if b[j] == 44 { return .None } }
+        }
+    }
+    dav_be(b, types_at + chosen * 6, 4, true)
+}
+
+fn dav_zone_offset(name: str, seconds: i64) -> Option<i64> needs { std.sys.Fs } {
+    if name == "UTC" || name == "Etc/UTC" || name == "GMT" { return .Some(0) }
+    if !dav_zone_name(name) { return .None }
+    let bytes = try { std.sys.Fs.read_regular_bounded("/usr/share/zoneinfo/${name}", 1048576)? } catch { _ => return .None }
+    dav_zone_offset_bytes(bytes.view_of(), seconds)
+}
+
+fn dav_tzid(line: str) -> str {
+    let value = dav_value(line)
+    if value.is_empty() { return "" }
+    let prefix = line[0..(line.len() - value.len() - 1)].clone()
+    for part in prefix.split(";") {
+        if part.starts_with("TZID=") {
+            let name = part[5..part.len()]
+            if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") { return name[1..(name.len()-1)].clone() }
+            return name.clone()
+        }
+    }
+    ""
+}
+
+fn dav_wall_seconds(date: std.time.Date, time: str) -> Option<i64> {
+    if !valid_time(time) { return .None }
+    let days = std.time.days_from_civil(date)
+    if days < -106750 || days > 106750 { return .None }
+    let hour = (time.byte(0)-48).to_i64()*10 + (time.byte(1)-48).to_i64()
+    let minute = (time.byte(3)-48).to_i64()*10 + (time.byte(4)-48).to_i64()
+    .Some(days * 86400 + hour * 3600 + minute * 60)
+}
+
+fn dav_zone_instant(date: std.time.Date, time: str, zone: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+    let .Some(wall) = dav_wall_seconds(date, time) else { return .None }
+    let guess = wall
+    for i in 0..4 {
+        let .Some(offset) = dav_zone_offset(zone, guess) else { return .None }
+        let next = wall - offset
+        if next == guess {
+            if next < -9223372036 || next > 9223372036 { return .None }
+            return .Some(std.time.Timestamp { ns: next * 1000000000 })
+        }
+        guess = next
+    }
+    .None
+}
+
+fn dav_zone_wall(instant: std.time.Timestamp, zone: str) -> Option<str> needs { std.sys.Fs } {
+    let seconds = instant.ns / 1000000000
+    let .Some(offset) = dav_zone_offset(zone, seconds) else { return .None }
+    let shifted = seconds + offset
+    if shifted < -9223372036 || shifted > 9223372036 { return .None }
+    .Some(std.time.format_civil(std.time.utc(std.time.Timestamp { ns: shifted * 1000000000 }), "%Y%m%dT%H%M%S"))
+}
+
+test "CalDAV timezone identifiers cannot escape the zone database" {
+    assert dav_zone_name("America/New_York")
+    assert dav_zone_name("Etc/GMT+5")
+    assert !dav_zone_name("../etc/passwd")
+    assert !dav_zone_name("/etc/localtime")
+    assert !dav_zone_name("America//Chicago")
+}

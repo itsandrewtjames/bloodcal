@@ -53,5 +53,17 @@ with tempfile.TemporaryDirectory() as directory:
     added = call("events", "create", "--title", "New", "--date", "2026-12-23", "--all-day")
     assert added["eventId"] > task["id"]
     call("events", "show", str(task["id"]), status=4)
+    series = call("events", "create", "--title", "Overnight", "--date", "2026-12-21",
+                  "--start", "18:00", "--end", "09:00", "--end-date", "2026-12-22",
+                  "--repeat", "weekly", "--every", "2", "--days", "MO,WE", "--count", "4")
+    def overnight():
+        return [r for r in call("events", "list", "--from", "2026-12-20", "--to", "2027-02-10")
+                if r["title"] in ("Overnight", "Later")]
+    series_rows = overnight()
+    assert [r["date"] for r in series_rows] == ["2026-12-21","2026-12-23","2027-01-04","2027-01-06"], series_rows
+    call("events","update",str(series["eventId"]),"--title","Later","--scope","following",
+         "--occurrence",str(series_rows[2]["startMs"]))
+    assert [r["title"] for r in overnight()] == ["Overnight","Overnight","Later","Later"], overnight()
+    assert overnight()[-1]["endDate"] == "2027-01-07", overnight()
 print("Local command smoke tests passed")
 PY

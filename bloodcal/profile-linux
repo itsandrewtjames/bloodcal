@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Benchmark the installed-style launcher on an isolated M1 Max Wayland output."""
+import csv, datetime, json, os, statistics, subprocess, sys, tempfile, time
+from pathlib import Path
+
+source = Path(__file__).resolve().parent
+clock = time.monotonic
+rate = os.sysconf("SC_CLK_TCK")
+today = datetime.date.today().replace(day=1)
+runs = int(sys.argv[1]) if len(sys.argv) > 1 else 5
+
+oma = os.environ.get("OMACAL_BENCH_APP")
+forward, back = ("l","h") if oma else ("Page_Down","Page_Up")
+
+def sample(pid):
+    values = process(pid)
+    values["processes"] = 1
+    if oma:
+        for path in Path(f"/proc/{pid}/task").glob("*/children"):
+            for child in path.read_text().split():
+                other = sample(int(child))
+                for field in values:
+                    if field != "at": values[field] += other[field]
+    return values
+
+def process(pid):
+    proc = Path("/proc") / str(pid)
+    fields = (proc / "stat").read_text().split()
+    memory = {line.split(":")[0]: int(line.split()[1]) for line in
+              (proc / "smaps_rollup").read_text().splitlines()[1:]}
+    engines = {}
+    for file in (proc / "fdinfo").iterdir():
+        try:
+            data = {s.split(":")[0]: s.split()[1] for s in file.read_text().splitlines() if s.startswith("drm-")}
+        except FileNotFoundError:
+            continue
+        if "drm-client-id" in data:
+            engines[data["drm-client-id"]] = int(data.get("drm-engine-fragment", 0))
+    return dict(at=clock(), cpu=(int(fields[13])+int(fields[14]))/rate,
+                pss=round(memory["Pss"]/1024, 2), rss=round(memory["Rss"]/1024, 2),
+                gpu=sum(engines.values()), threads=int(fields[19]))
+
+def cpu(a,b):
+    return round(100*(b["cpu"]-a["cpu"])/(b["at"]-a["at"]), 2)
+
+def wait_until(fn):
+    end = clock()+8
+    while clock()<end:
+        if fn(): return
+        time.sleep(.005)
+    raise RuntimeError(f"timeout waiting for {fn}")
+
+def windows():
+    def pids(node):
+        if node.get("pid"): yield node["pid"]
+        for child in node["nodes"]+node.get("floating_nodes", []):
+            yield from pids(child)
+    return list(pids(json.loads(run("swaymsg","-rt","get_tree"))))
+
+def run(*cmd):
+    return subprocess.check_output(cmd, env=env, timeout=15)
+
+def keys(count):
+    run("wtype","-s","160",*(["-k",forward,"-s","190","-k",back,"-s","190"]*count))
+
+def shot():
+    return run("grim","-s",".5","-")
+
+def trial(i):
+    assert not windows()
+    with (root/"app.log").open("w") as log:
+        start = clock()
+        app = subprocess.Popen(["dbus-run-session","--",oma] if oma else [source/"run-linux"],env=env,stderr=log,stdout=log,start_new_session=True)
+        try:
+            wait_until(lambda: bool(windows()) if oma else app.pid in windows())
+            pid = windows()[0]
+            mapped = round((clock()-start)*1000)
+            time.sleep(1.5 if oma else .8)
+            renderer = (root/"app.log").read_text()
+            if not oma and "renderer=Apple M1 Max" not in renderer:
+                raise RuntimeError(renderer)
+            before = shot()
+            run("wtype","-s","160","-k",forward)
+            time.sleep(.4)
+            after = shot()
+            assert before != after
+            run("wtype","-s","160","-k",back)
+            time.sleep(.6)
+            assert before == shot()
+            if i == 1 and os.getenv("BLOODCAL_CAPTURE"):
+                Path(os.environ["BLOODCAL_CAPTURE"]).write_bytes(before)
+            a = sample(pid)
+            time.sleep(4)
+            b = sample(pid)
+            keys(15)
+            c = sample(pid)
+            assert c["gpu"] > b["gpu"], "GPU fragment time did not advance"
+            time.sleep(.5)
+            assert before == shot(), "Month did not return to its starting view"
+            return dict(run=i,map_ms=mapped,idle_cpu=cpu(a,b),idle_pss_mib=b["pss"],
+                idle_rss_mib=b["rss"],threads=b["threads"],processes=b["processes"],navigation_cpu=cpu(b,c),
+                navigation_pss_mib=c["pss"],fragment_ms=round((c["gpu"]-b["gpu"])/1e6,3))
+        finally:
+            if app.poll() is None: os.killpg(app.pid, 15)
+            app.wait(timeout=5)
+            wait_until(lambda: not windows())
+
+with tempfile.TemporaryDirectory(prefix="bloodcal-perf-") as tmp:
+    root = Path(tmp)
+    env = dict(HOME=tmp, PATH="/usr/bin:/bin", LANG="C.UTF-8", XDG_RUNTIME_DIR=tmp,
+               XDG_DATA_HOME=tmp, WLR_BACKENDS="headless", WLR_RENDERER="gles2",
+               WLR_RENDER_DRM_DEVICE="/dev/dri/renderD128", WLR_LIBINPUT_NO_DEVICES="1",
+               BLOODCAL_GRAPHICS_DEBUG="1")
+    (root/"bloodcal").mkdir()
+    events = [dict(title=f"Example {i}",date=today.replace(day=i%28+1).isoformat(),
+                   time=f"{i%24:02}:00") for i in range(100)]
+    (root/"bloodcal/events.json").write_text(json.dumps(dict(events=events)))
+    (root/"sway.conf").write_text("output HEADLESS-1 mode 1706x2138 scale 2\ndefault_border pixel 4\n")
+    if oma:
+        import sqlite3
+        folder = root/"com.omacal.app"
+        folder.mkdir()
+        target = folder/"omacal.db"
+        env.update(GDK_BACKEND="wayland", NO_AT_BRIDGE="1", XDG_CONFIG_HOME=tmp+"/config", XDG_CACHE_HOME=tmp+"/cache")
+    results = []
+    print(f"load={os.getloadavg()} cores={os.cpu_count()} month={today}",file=sys.stderr)
+    with (root/"sway.log").open("w") as log:
+        sway = subprocess.Popen(["sway","-c",root/"sway.conf"],env=env,stdout=log,stderr=log)
+        try:
+            socket = root/f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+            wait_until(socket.is_socket)
+            env.update(SWAYSOCK=str(socket), WAYLAND_DISPLAY="wayland-1")
+            wait_until((root/"wayland-1").is_socket)
+            time.sleep(.4)
+            if oma:
+                proc = subprocess.Popen(["dbus-run-session","--",oma],env=env,start_new_session=True,stdout=log,stderr=log)
+                try:
+                    wait_until(windows)
+                    time.sleep(2)
+                finally:
+                    if proc.poll() is None: os.killpg(proc.pid,15)
+                    proc.wait(timeout=5)
+                wait_until(lambda: not windows())
+                with sqlite3.connect(target) as db:
+                    db.execute("insert into accounts(id,google_sub,email,created_at,provider) values (1,'local','bench@example.invalid',0,'local')")
+                    cal = 1
+                    db.executemany("insert or replace into settings(key,value) values (?,?)", [("default_view","month"), ("last_view","month"), ("weather_enabled","false")])
+                    db.execute("insert into calendars(id,account_id,google_id,summary,timezone,access_role) values (1,1,'local','Calendar','UTC','owner')")
+                    for i,event in enumerate(events):
+                        start = int(datetime.datetime.fromisoformat(event["date"]+"T"+event["time"]).timestamp()*1000)
+                        db.execute("insert into events(calendar_id,google_id,summary,start_utc,end_utc,start_tz,end_tz,updated_at) values (?,?,?,?,?,?,?,?)",(cal,f"bench{i}",event["title"],start,start+1800000,"UTC","UTC",start))
+                db.close()
+            for i in range(1,runs+1):
+                results.append(trial(i))
+                print(results[-1],file=sys.stderr,flush=True)
+        except Exception:
+            if (root/"app.log").exists(): print((root/"app.log").read_text()[-700:],file=sys.stderr)
+            print((root/"sway.log").read_text()[-1000:],file=sys.stderr)
+            raise
+        finally:
+            sway.terminate()
+            sway.wait(timeout=5)
+    writer=csv.DictWriter(sys.stdout,fieldnames=results[0],lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(results)
+    for key in list(results[0])[1:]:
+        print(key,statistics.median(r[key] for r in results),file=sys.stderr)

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/tray"
+export PATH="$HOME/.blood/bin:$HOME/.local/opt/bloodcal/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$HOME/.local/opt/bloodcal/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+blood check
+blood build bloodtray.main -o "$PWD/../bloodcal-tray"

@@ -3,6 +3,11 @@ namespace bloodcal
 pub struct Event {
     date: std.time.Date, title: str, time: str
     end_time: str = ""
+    end_date: str = ""
+    guests: str = ""
+    every: str = ""
+    days: str = ""
+    count: str = ""
     all_day: bool = false
     calendar: str = ""
     color: str = ""
@@ -17,9 +22,13 @@ pub struct Event {
     excluded: str = ""
     local_id: u64 = 0
     source: u64 = 0
+    segment_start: str = ""
     remote: bool = false
     read_only: bool = false
+    notify_guests: bool = false
+    make_meet: bool = false
     can_reply: bool = false
+    pending_reply: bool = false
     can_edit: bool = false
     meeting: str = ""
 }
@@ -28,6 +37,11 @@ pub struct Event {
 struct StoredEvent {
     date: str, title: str, time: str
     end_time: str = ""
+    end_date: str = ""
+    guests: str = ""
+    every: str = ""
+    days: str = ""
+    count: str = ""
     all_day: bool = false
     calendar: str = ""
     color: str = ""
@@ -114,6 +128,11 @@ fn load_events(path: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Stdi
             std.sys.Stdio.eprintln("Invalid event in storage. Changes were not saved.")
             return .None
         }
+        event.end_date = row.end_date.clone()
+        event.guests = row.guests.clone()
+        event.every = row.every.clone()
+        event.days = row.days.clone()
+        event.count = row.count.clone()
         event.end_time = row.end_time.clone()
         event.all_day = row.all_day
         event.calendar = row.calendar.clone()
@@ -138,6 +157,11 @@ fn stored_rows(events: Vec<Event>) -> Vec<StoredEvent> {
     let rows = Vec.new<StoredEvent>()
     for event in events {
         rows.push(StoredEvent { date: std.time.format_date(event.date), title: event.title.clone(), time: event.time.clone(),
+            end_date: event.end_date.clone(),
+            guests: event.guests.clone(),
+            every: event.every.clone(),
+            days: event.days.clone(),
+            count: event.count.clone(),
             end_time: event.end_time.clone(),
             all_day: event.all_day,
             calendar: event.calendar.clone(),
@@ -259,20 +283,26 @@ fn mutate_events(dir: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.S
 
 enum Launch { Window(Vec<Event>), Exit(u8) }
 
-fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let args = std.os.args()
     let .Some(dir) = data_dir() else {
         std.sys.Stdio.eprintln("Set HOME or an absolute XDG_DATA_HOME to use event storage.")
         return .Exit(1)
     }
-    if args.is_empty() || (args[0] == "list" && args.len() == 1) {
+    if args.is_empty() || (args.len() == 1 && args[0] == "--quick-add") || (args[0] == "list" && args.len() == 1) {
         let .Some(events) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
-        if args.is_empty() {
+        if args.is_empty() || args[0] == "--quick-add" {
             return .Window(move events)
         }
         list_events(events)
         return .Exit(0)
     }
+    if args[0] == "widget" { return .Exit(widget_cli(args, dir)) }
+    if args[0] == "google" { return .Exit(google_cli(args)) }
+    if args[0] == "dav" { return .Exit(dav_cli(args)) }
+    if args[0] == "sync" && args.len() == 1 { return .Exit(sync_calendars(dir)) }
+    if args[0] == "remind" && args.len() == 1 { return .Exit(remind_once(dir)) }
+    if args[0] == "weather" { return .Exit(weather_cli(args, dir)) }
     if args[0] == "subscriptions" || args[0] == "subscribe" || args[0] == "unsubscribe" || args[0] == "sync" {
         return .Exit(subscription_command(args, dir))
     }
@@ -283,7 +313,7 @@ fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys
     }
     if args[0] == "import" && args.len() == 2 {
         let input = try { std.sys.Fs.read_text(args[1])? } catch { _ => { std.sys.Stdio.eprintln("Cannot read calendar file."); return .Exit(1) } }
-        let .Some(items) = decode_ics(input) else {
+        let .Some(items) = decode_external_ics(input) else {
             std.sys.Stdio.eprintln("Unsupported or malformed iCalendar file. Nothing imported.")
             return .Exit(1)
         }

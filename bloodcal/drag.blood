@@ -16,7 +16,7 @@ fn clock_text(minutes: i64) -> str {
 
 fn moved_event(e: Event, date: std.time.Date, hour: i64) -> Option<Event> {
     if hour < -1 || hour > 23 { return .None }
-    let result = Event { date, ..e.clone() }
+    let result = on_date(e, date)
     if hour >= 0 {
         let prev = minute_in_day(e.time)
         let duration = if e.all_day { 60 } else if e.end_time.is_empty() { 0 } else { minute_in_day(e.end_time) - prev }
@@ -31,9 +31,9 @@ fn moved_event(e: Event, date: std.time.Date, hour: i64) -> Option<Event> {
 
 fn preview_drop(mut s: State, i: u64, d: std.time.Date, hour: i64) needs { std.sys.Process, std.sys.Env } {
     if i >= s.events.len() { return }
-    let e = s.events[i]
+    let e = whole_event(s.events[i])
     if e.read_only { s.notice = "Subscribed calendars are read-only."; return }
-    let original = if e.remote { load_details(e) } else { e.clone() }
+    let original = e.clone()
     if original.remote && !original.can_edit {
         s.notice = "This item cannot be moved from BloodCal."
         return
@@ -43,7 +43,7 @@ fn preview_drop(mut s: State, i: u64, d: std.time.Date, hour: i64) needs { std.s
         return
     }
     s.single = !original.remote && !original.repeat.is_empty()
-    if s.single { item.repeat = ""; item.until = ""; item.excluded = ""; item.id = "" }
+    if s.single { item.repeat = ""; item.every = ""; item.days = ""; item.count = ""; item.until = ""; item.excluded = ""; item.id = "" }
     s.editor = edit_event(item)
     if original.remote { s.editor.original = original.clone() }
     else { s.editor.original.date = original.date }

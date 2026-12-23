@@ -102,9 +102,9 @@ fn view_blocks(s: State, first: std.time.Date, days: u64) -> Vec<ViewBlock> {
         for i in 0..s.events.len() {
             let e = s.events[i]
             if e.all_day || !bloodcal.calendar.same_day(e.date, date) { continue }
-            let start = minute_in_day(e.time)
+            let start = if !e.segment_start.is_empty() && e.segment_start != std.time.format_date(date) { 0i64 } else { minute_in_day(e.time) }
             if start < 0 { continue }
-            let finish = minute_in_day(e.end_time)
+            let finish = if !e.segment_start.is_empty() && e.end_date != std.time.format_date(date) { 1440i64 } else { minute_in_day(e.end_time) }
             let end = if finish > start + 25 { finish } else if start + 25 < 1440 { start + 25 } else { 1440 }
             let lane = 0u64
             while lane < ends.len() && ends[lane] > start { lane += 1 }

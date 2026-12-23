@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export XDG_DATA_HOME="$tmp" PATH="$tmp:$PATH" TZ=UTC
+cat > "$tmp/notify-send" <<'STUB'
+#!/bin/sh
+echo "$@" >> "$XDG_DATA_HOME/calls"
+test -f "$XDG_DATA_HOME/working"
+STUB
+chmod +x "$tmp/notify-send"
+read -r day hour < <(date -u -d '2 minutes ago' '+%F %H:%M')
+./run-linux events create --title Retry --date "$day" --start "$hour" --end-date "$(date -u -d "8 minutes" +%F)" --end "$(date -u -d "8 minutes" +%H:%M)" --reminder 0 >/dev/null
+./run-linux remind
+touch "$tmp/working"
+./run-linux remind &
+first=$!
+./run-linux remind
+wait "$first"
+./run-linux remind
+[[ $(grep -c Retry "$tmp/calls") == 2 ]]
+echo 'Reminder catch-up, failed delivery retry and duplicate suppression passed.'

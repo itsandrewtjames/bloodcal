@@ -4,13 +4,14 @@ fn list_matches(e: Event, query: str) -> bool {
     let q = std.text.ascii_lower_str(query.trim())
     if q.is_empty() { return true }
     if q.starts_with("location:") { return std.text.lower(e.location).contains(q[9..q.len()].trim()) }
-    for value in [e.title.clone(), e.location.clone(), e.calendar.clone(), e.notes.clone(), std.time.format_date(e.date), e.time.clone()] {
+    for value in [e.title.clone(), e.location.clone(), e.calendar.clone(), e.notes.clone(), e.guests.clone(), std.time.format_date(e.date), e.time.clone()] {
         if std.text.contains(std.text.ascii_lower_str(value), q) { return true }
     }
     false
 }
 
 fn list_includes(e: Event, panel: str, query: str) -> bool {
+    if panel == "invitations" { return e.remote && e.pending_reply }
     if panel == "tasks" && !e.task { return false }
     if panel == "search" { return list_matches(e, query) }
     true
@@ -35,7 +36,7 @@ fn draw_list(s: State, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { bg: .Some(s.theme.surface), border: .Some(s.theme.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(7.0), clip_children: true })
     v.col("list-panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
         v.row("list-header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-            let name = if s.panel == "tasks" { "Tasks · ${s.day.year}" } else if s.panel == "search" { "Search ${s.day.year}" } else { "Next 90 days" }
+            let name = if s.panel == "tasks" { "Tasks" } else if s.panel == "search" { "Search all calendars" } else if s.panel == "invitations" { "Invitations" } else { "Next 90 days" }
             v.text_box("title", name, .Fill, .Hug, title)
             if s.panel == "tasks" { v.button_box("new-task", "New task", .Hug, .Hug, active, .NewTask) }
             v.button_box("close", "Calendar", .Hug, .Hug, button, .Cancel)

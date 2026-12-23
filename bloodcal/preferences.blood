@@ -38,7 +38,7 @@ fn show_rows(rows: Vec<Event>, prefs: Preferences, panel: str) -> Vec<Event> {
     for e in rows {
         if panel != "tasks" && prefs.hide_done && e.task && e.done { continue }
         if !e.repeat.is_empty() && panel == "search" && !e.task {
-            let key = if e.remote { "remote-${e.id.split(":")[1]}" } else if e.read_only { e.id.clone() } else { "local-${e.source}" }
+            let key = if e.remote { "remote-${e.id}" } else if e.read_only { e.id.clone() } else { "local-${e.source}" }
             if seen.contains(key) { continue }
             seen.insert(key)
         }
