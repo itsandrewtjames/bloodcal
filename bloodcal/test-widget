@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+python3 - <<'PY'
+from datetime import date, timedelta
+import json, os, subprocess, tempfile
+
+with tempfile.TemporaryDirectory() as home:
+    def run(*args):
+        return subprocess.check_output(["./run-linux", *args], env={**os.environ,
+            "HOME": home, "XDG_DATA_HOME": home, "XDG_CONFIG_HOME": home}, text=True)
+    def read():
+        return json.loads(run("widget", "upcoming"))
+    def day(n):
+        return (date.today() + timedelta(days=n)).isoformat()
+    assert read() == {"events": [], "tasks": []}
+    for n in [-1, 0, 6, 7]:
+        run("events", "create", "--title", f"Day {n}", "--date", day(n), "--all-day")
+    run("tasks", "add", "Later", "--due", day(3))
+    run("tasks", "add", "Unscheduled")
+    done = json.loads(run("tasks", "add", "Finished", "--due", day(0), "--json"))
+    run("tasks", "done", str(done["data"]["id"]))
+    data = read()
+    assert [e["title"] for e in data["events"]] == ["Day 0", "Day 6"], data
+    assert [e["title"] for e in data["tasks"]] == ["Later"], data
+    assert all(not e["inProgress"] and not e["meeting"] for e in data["events"])
+    print("Seven-day agenda and due tasks passed")
+PY

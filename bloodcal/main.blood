@@ -578,6 +578,11 @@ pub fn main() -> u8 {
         let state = State { view: prefs.default_view, prefs: prefs.clone(), day: day, now: d, theme: palette(), local: move events, editor: new_editor(day) }
         state.task_lists = load_task_lists()
         state.linked = prefs.connected
+        if args.len() == 1 && args[0] == "--settings" {
+            state.panel = "prefs"
+            state.query.set(state.prefs.quiet)
+            state.zone_input.set(state.prefs.second_zone)
+        }
         if std.os.args().contains("--quick-add") { state.panel = "quick" }
         if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
         refresh(mut state)

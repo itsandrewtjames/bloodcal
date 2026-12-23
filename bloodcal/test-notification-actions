@@ -51,6 +51,9 @@ cal = dict(id='work', summary='Work', accessRole='owner', events=rows)
 account = dict(email='demo@example.invalid', access_token='', refresh_token='', expires_at=0, calendars=[cal])
 cache = data/'google/accounts.json'
 cache.write_text(json.dumps(dict(accounts=[account])))
+agenda = json.loads(subprocess.check_output([sys.argv[1], "widget", "upcoming"]))
+assert sorted(row["meeting"] for row in agenda["events"]) == ["", url]
+assert all(row["inProgress"] for row in agenda["events"])
 subprocess.run([sys.argv[1], 'remind'], check=True)
 cards = sorted(map(json.loads, (home/'cards').read_text().splitlines()), key=len)
 assert [[a['label'] for a in card] for card in cards] == [

@@ -1,15 +1,15 @@
 {
   "schemaVersion": 1,
   "id": "bloodcal.upcoming",
-  "name": "BloodCal upcoming",
-  "version": "1.0.0",
+  "name": "BloodCal agenda",
+  "version": "2.0.0",
   "author": "BloodCal",
   "description": "Upcoming events from BloodCal's local calendar cache",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "Upcoming.qml" },
   "barWidget": {
-    "displayName": "BloodCal upcoming",
-    "description": "Upcoming calendar events",
+    "displayName": "BloodCal agenda",
+    "description": "Seven-day agenda, tasks and meeting links",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "right"

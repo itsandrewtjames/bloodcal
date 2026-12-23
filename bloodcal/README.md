@@ -1,6 +1,6 @@
 # BloodCal for Linux
 
-BloodCal runs independently of OmaCal. Blood handles the calendar, editor, accounts, storage, CLI and tray actions. The window uses the Blood UI library with a [C graphics host](graphics/native.c) and GLSL shaders for EGL and OpenGL ES. The tray binds to GTK through a small C callback. The optional Omarchy widget uses QML.
+BloodCal runs independently of OmaCal. Blood handles the calendar, editor, accounts, storage, CLI and tray actions. The window uses the Blood UI library with a [C graphics host](graphics/native.c) and GLSL shaders for EGL and OpenGL ES. The tray binds to GTK through a small C callback. The Omarchy widget uses QML.
 
 [Feature coverage](PARITY.md) · [M1 Max measurements](PROFILE.md)
 
@@ -106,7 +106,7 @@ The sync process refreshes the accounts before submitting pending writes. A fail
 
 Run `bloodcal skill install` to link the packaged Codex skill under $CODEX_HOME/skills or ~/.codex/skills. Reinstalling the app refreshes the linked instructions. An existing unrelated skill is preserved.
 
-Run `bloodcal tray` to show the tray icon. On Omarchy, left-click to open or focus BloodCal and right-click for the menu. The window checks reminders every 30 seconds. On Omarchy, reminder cards offer **Open event** and **Snooze 5m**. **Join meeting** appears first when the event has a supported HTTPS meeting link. Clicking the card runs its first action. Opening a reminder launches a separate BloodCal window for that occurrence. Snoozing affects only that occurrence.
+The window checks reminders every 30 seconds. On Omarchy, reminder cards offer **Open event** and **Snooze 5m**. **Join meeting** appears first when the event has a supported HTTPS meeting link. Clicking the card runs its first action. Opening a reminder launches a separate BloodCal window for that occurrence. Snoozing affects only that occurrence.
 
 Actions work for recent reminders (up to 24 hours). BloodCal looks up meeting links in the current calendar cache when you click. If Omarchy’s notification helper is unavailable, BloodCal falls back to `notify-send` without the buttons.
 
@@ -117,7 +117,18 @@ systemctl --user daemon-reload
 systemctl --user enable --now bloodcal-remind.timer bloodcal-sync.timer bloodcal-tray.service
 ```
 
-Run ./install-widget --enable to add the Omarchy bar widget. It reads bloodcal widget upcoming from the cache. To fetch a forecast, run bloodcal weather LATITUDE LONGITUDE. This sends those coordinates to Open-Meteo. The Weather button reads the cached forecast.
+### Omarchy mini agenda
+
+The default Linux install adds the calendar button when the Omarchy shell is running. To install or update the button separately, run `./install-widget --enable` in an active session. The tray service skips startup when the widget is installed. Other Linux desktops can use `bloodcal tray` for a standalone menu.
+
+- Left-click for the next seven days. Switch between **Agenda** and **Tasks**, and use **Earlier today** to reveal finished events.
+- **Join** opens a meeting link. **Open calendar** or middle-click brings up the full window.
+- Right-click for **Quick create**, **Sync now** and **Settings**.
+- Press **Escape** or click outside to dismiss.
+
+The widget reads `bloodcal widget upcoming` when opened and every minute while visible. Its JSON can contain private titles and meeting links. Tasks show incomplete items due in the seven-day window.
+
+To fetch a forecast, run `bloodcal weather LATITUDE LONGITUDE`. This sends those coordinates to Open-Meteo. The Weather button reads the cached forecast.
 
 ## Verification
 

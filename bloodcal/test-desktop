@@ -14,7 +14,7 @@ if [[ ${1:-} != --session ]]; then
     export BLOODCAL_TEST_TMP="$tmp" BLOODCAL_TEST_ROOT="$root"
     export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
     export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus"
-    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+    unset HYPRLAND_INSTANCE_SIGNATURE DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
     timeout 90s dbus-run-session -- "$root/test-desktop" --session
     exit
 fi
@@ -99,7 +99,7 @@ for _ in {1..30}; do [[ -e $tmp/watcher-ready ]] && break; sleep .1; done
 mkdir -p "$XDG_DATA_HOME/bloodcal"
 printf '%s\n' '{"week_start":6,"second_zone":"Europe/London","hour_height":60}' > "$XDG_DATA_HOME/bloodcal/preferences.json"
 "$root/run-linux" tasks list-create Research >/dev/null
-"$root/run-linux" >"$tmp/app.log" 2>&1 &
+"$root/run-linux" --settings >"$tmp/app.log" 2>&1 &
 app=$!
 pids+=("$app")
 wait_text() {
@@ -123,6 +123,8 @@ heading_hash() {
     grim "$tmp/heading.png"
     magick "$tmp/heading.png" -crop 360x45+0+35 +repage gray:- | sha256sum | cut -d' ' -f1
 }
+wait_text "Preferences"
+key Escape
 wait_text 'Nothing scheduled'
 swaymsg -t get_tree -r | /usr/bin/python3 -c '
 import json, sys

@@ -36,7 +36,7 @@ case ${BLOODCAL_RENDERER:-auto} in
 esac
 # The calendar's workspace rule can map a new window silently. Focus only
 # the newly launched window, leaving existing drafts alone.
-if [[ ( $# == 0 || ${1:-} == --reminder-open || ${1:-} == --quick-add ) && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+if [[ ( $# == 0 || ${1:-} == --reminder-open || ${1:-} == --settings || ${1:-} == --quick-add ) && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
     target=$$
     (
         for _ in {1..40}; do

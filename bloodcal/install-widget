@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${1:-} != --enable || $# != 1 ]]; then
-    echo 'Usage: ./install-widget --enable' >&2
-    exit 2
-fi
-root=$(dirname "$(readlink -f "$0")")
-command -v bloodcal >/dev/null || { echo 'Install bloodcal and put it on PATH first.' >&2; exit 1; }
-command -v omarchy >/dev/null || { echo 'Omarchy is required.' >&2; exit 1; }
+[[ $# == 1 && $1 == --enable ]] || { echo 'Usage: ./install-widget --enable' >&2; exit 2; }
+cd "$(dirname "$(readlink -f "$0")")"
+command -v bloodcal >/dev/null
+omarchy plugin validate "$PWD/widget"
 dest=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/bloodcal.upcoming
-if [[ -e $dest ]]; then
-    echo "Refusing to overwrite $dest. Move it aside before installing." >&2
+if [[ -e $dest && $(jq -r .id "$dest/manifest.json") != bloodcal.upcoming ]]; then
+    echo "Unexpected plugin in $dest" >&2
     exit 1
 fi
-mkdir -p "$(dirname "$dest")"
-cp -R "$root/widget" "$dest"
-omarchy plugin validate "$dest"
+# Update only the shipped files, preserving any local additions.
+install -d "$dest/i18n"
+install -m644 widget/i18n/en.json "$dest/i18n/"
+install -m644 widget/Upcoming.qml widget/manifest.json "$dest/"
+omarchy-shell shell rescanPlugins
 omarchy bar put bloodcal.upcoming --section right
-echo 'BloodCal widget enabled. It reads cached events every minute. Disable it with omarchy plugin disable bloodcal.upcoming.'
+if systemctl --user is-active --quiet bloodcal-tray.service; then
+    systemctl --user stop bloodcal-tray.service
+fi

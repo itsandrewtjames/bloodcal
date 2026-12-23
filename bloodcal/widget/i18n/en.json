@@ -1,0 +1,7 @@
+{
+  "calendar":"Open calendar", "quick":"Quick create", "sync":"Sync now", "settings":"Settings",
+  "today":"Today", "tomorrow":"Tomorrow", "all":"All day", "join":"Join", "now":"Now",
+  "empty":"No events in the next seven days", "clear":"No tasks due in the next seven days",
+  "events":"Agenda", "tasks":"Tasks", "finished":"Earlier today", "load":"Loading…",
+  "error":"Couldn't load the agenda", "busy":"Syncing…", "failed":"Sync failed", "synced":"Updated"
+}

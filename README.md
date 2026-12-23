@@ -32,12 +32,18 @@ Press **T** for today, **J** or **K** to move between events, and **Shift + J** 
 
 On Omarchy, the running calendar and Papercraft icon follow your desktop palette. [Preview the light theme](docs/light.png). The Linux window uses EGL and OpenGL ES. See [feature coverage and known differences](bloodcal/PARITY.md) and [M1 Max measurements](bloodcal/PROFILE.md).
 
+### Mini agenda on Omarchy
+
+Left-click the calendar icon in the bar to see events and due tasks for the next seven days without switching workspaces. **Join** opens the meeting link. Right-click for quick create, sync and settings. Middle-click opens the full calendar.
+
+![BloodCal mini agenda with sample events](docs/agenda.png)
+
 ## Source layout
 
-The [calendar application](bloodcal) and its [tray](bloodcal/tray) are written in Blood. The [graphics host](bloodcal/graphics) uses C and GLSL, and the tray has a small C callback. Shell scripts handle installation and the optional [Omarchy widget](bloodcal/widget) uses QML. GitHub’s [language list](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) does not currently recognize `.blood` files.
+The [calendar application](bloodcal) and its [tray](bloodcal/tray) are written in Blood. The [graphics host](bloodcal/graphics) uses C and GLSL, and the tray has a small C callback. Shell scripts handle installation and the [Omarchy widget](bloodcal/widget) uses QML. GitHub’s [language list](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) does not currently recognize `.blood` files.
 
 ## Credits and license
 
 Thank you to **Extreme Labs and the [OmaCal contributors](https://github.com/x3me/omacal/graphs/contributors)** for the original calendar, its keyboard-driven workflows, and the open-source foundation for this fork. BloodCal is maintained separately. The [MIT license](LICENSE) retains the original copyright notice.
 
-The native graphics integration uses code from [Blood](https://github.com/anomalyco/blood) by Anomaly under its [MIT license](bloodcal/graphics/LICENSE). The [earlier hybrid implementation](https://github.com/itsandrewtjames/bloodcal/tree/8ff27e642ccd3cb1da2e924be87cb93125db26f3) remains in the fork’s history.
+The native graphics integration uses code from [Blood](https://github.com/anomalyco/blood) by Anomaly under its [MIT license](bloodcal/graphics/LICENSE).

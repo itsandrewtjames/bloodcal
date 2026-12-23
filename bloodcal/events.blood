@@ -310,9 +310,10 @@ fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys
         return .Exit(1)
     }
     let reminder = args.len() == 2 && (args[0] == "--reminder-open" || args[0] == "--reminder-join")
-    if reminder || args.is_empty() || (args.len() == 1 && args[0] == "--quick-add") || (args[0] == "list" && args.len() == 1) {
+    let window = reminder || args.is_empty() || (args.len() == 1 && (args[0] == "--quick-add" || args[0] == "--settings"))
+    if window || (args[0] == "list" && args.len() == 1) {
         let .Some(events) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
-        if reminder || args.is_empty() || args[0] == "--quick-add" {
+        if window {
             return .Window(move events)
         }
         list_events(events)
@@ -325,7 +326,7 @@ fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys
     if args[0] == "sync" && args.len() == 1 { return .Exit(locked_sync(dir)) }
     if args[0] == "remind" && args.len() == 1 { return .Exit(remind_once(dir)) }
     if args[0] == "weather" { return .Exit(weather_cli(args, dir)) }
-    if args[0] == "subscriptions" || args[0] == "subscribe" || args[0] == "unsubscribe" || args[0] == "sync" {
+    if args[0] == "subscriptions" || args[0] == "subscribe" || args[0] == "unsubscribe" {
         return .Exit(subscription_command(args, dir))
     }
     if args[0] == "export" && args.len() == 1 {

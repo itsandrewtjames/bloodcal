@@ -8,10 +8,12 @@ struct WidgetEvent {
     allDay: bool
     calendar: str
     inProgress: bool
+    finished: bool
+    meeting: str
 }
 
 @derive(std.Json)
-struct WidgetFeed { version: u64, events: Vec<WidgetEvent> }
+struct WidgetFeed { events: Vec<WidgetEvent>, tasks: Vec<WidgetEvent> }
 
 fn widget_minutes(t: str) -> i64 {
     if !valid_time(t) { return 0 }
@@ -45,19 +47,23 @@ fn widget_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let now = reminder_now()
     let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
     let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
-    let upcoming = expand(rows, dt.date, std.time.add_days(dt.date, 7))
+    let upcoming = expand(rows, dt.date, std.time.add_days(dt.date, 6))
     order_events(mut upcoming)
     let result = Vec.new<WidgetEvent>()
+    let tasks = Vec.new<WidgetEvent>()
+    let today = day_no(dt.date)
     for e in upcoming {
-        if prefs.hidden.contains(e.calendar_key) || e.task || widget_end(e) <= now { continue }
+        if prefs.hidden.contains(e.calendar_key) || e.undated || (e.task && e.done) || (day_no(e.date) < today && widget_end(e) <= today * 1440) { continue }
         let start = day_no(e.date) * 1440 + (if e.all_day { 0 } else { widget_minutes(e.time) })
-        result.push(WidgetEvent {
+        let finished = !e.task && widget_end(e) <= now
+        let row = WidgetEvent {
             title: e.title.clone(), date: std.time.format_date(e.date), time: e.time.clone(),
-            allDay: e.all_day, calendar: e.calendar.clone(), inProgress: start <= now
-        })
-        if result.len() >= 12 { break }
+            allDay: e.all_day, calendar: e.calendar.clone(), inProgress: !e.task && !finished && !e.all_day && start <= now,
+            finished: finished, meeting: if !finished && !e.task && safe_meeting_url(e.meeting) { e.meeting.clone() } else { "" }
+        }
+        if e.task { tasks.push(move row) } else { result.push(move row) }
     }
-    let json = std.json.encode(WidgetFeed { version: 1, events: result })
+    let json = std.json.encode(WidgetFeed { events: result, tasks: tasks })
     output("${json}\n")
     0
 }

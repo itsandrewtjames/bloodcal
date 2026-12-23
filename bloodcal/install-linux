@@ -23,8 +23,7 @@ install -Dm644 skills/bloodcal/SKILL.md "$dest/skills/bloodcal/SKILL.md"
 ./install-icon
 install -m644 bloodcal.desktop "$prefix/share/applications/"
 ln -sfn ../lib/bloodcal/run-linux "$prefix/bin/bloodcal"
-# Retire only the exact link made by the previous hybrid installer.
-if [[ $(readlink "$prefix/bin/bloodcal-engine" || true) == ../lib/bloodcal/bloodcal-engine ]]; then
-    unlink "$prefix/bin/bloodcal-engine"
-fi
 install -m644 systemd/* "$prefix/lib/systemd/user/"
+if [[ $prefix == "$HOME/.local" ]] && command -v omarchy >/dev/null && omarchy-shell shell ping >/dev/null 2>&1; then
+    PATH="$prefix/bin:$PATH" ./install-widget --enable
+fi

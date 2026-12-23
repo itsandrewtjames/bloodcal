@@ -1,6 +1,7 @@
 [Unit]
 Description=BloodCal status menu
 PartOf=graphical-session.target
+ConditionPathExists=!%E/omarchy/plugins/bloodcal.upcoming/manifest.json
 After=graphical-session-pre.target
 
 [Service]
