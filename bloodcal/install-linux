@@ -20,6 +20,7 @@ done
 install -m644 ../LICENSE "$dest/LICENSE"
 install -m644 graphics/LICENSE "$dest/LICENSE-ui"
 install -Dm644 skills/bloodcal/SKILL.md "$dest/skills/bloodcal/SKILL.md"
+./install-icon
 install -m644 bloodcal.desktop "$prefix/share/applications/"
 ln -sfn ../lib/bloodcal/run-linux "$prefix/bin/bloodcal"
 # Retire only the exact link made by the previous hybrid installer.

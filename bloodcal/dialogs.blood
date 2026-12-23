@@ -1,0 +1,107 @@
+namespace bloodcal
+
+fn dialog_style(theme: ui.Theme, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(blend(theme.bg, theme.surface, 0.28)),
+        border: .Some(theme.border), border_w: 1.0,
+        radius: 18.0, clip_children: true, blocks_input: true, pad: ui.Insets.all(22.0),
+        shadow_alpha: 0.35, shadow_blur: 24.0, shadow_dy: 10.0,
+    })
+}
+
+fn dialog_padding(panel: str, width: f32, height: f32) -> ui.Insets {
+    let w = match panel {
+        "quick" | "delete" | "scope" | "notify" | "rsvp" => 480.0
+        "details" | "commands" => 550.0
+        "help" => 742.0
+        _ => 696.0
+    }
+    let h = match panel {
+        "quick" => 234.0
+        "delete" | "scope" | "notify" | "rsvp" => 330.0
+        "details" => 440.0
+        "connection" => 526.0
+        "commands" => 510.0
+        "help" => 550.0
+        "edit" => 788.0
+        _ => 640.0
+    }
+    ui.Insets.xy(panel_margin(width, w), panel_margin(height, h))
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.panel.is_empty() {
+            draw_surface(s, mut v, true)
+        } else {
+            // Lists and search use a different date range. Keep the grid that opened them.
+            let d = s.calendar_day ?? s.day
+            let base = State {
+                day: d, now: s.now, minute: s.minute, view: s.view, theme: s.theme.clone(),
+                local: [], editor: new_editor(d), prefs: s.prefs.clone(), linked: s.linked,
+                zone_labels: s.zone_labels.clone(), unanswered: s.unanswered,
+                selected: if s.calendar_day.is_some() { s.calendar_index } else { s.selected },
+                events: if s.calendar_day.is_some() { s.calendar_rows.clone() } else { s.events.clone() },
+            }
+            draw_surface(base, mut v, false)
+            let shade = v.style(ui.Style {
+                overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(5, 8, 16, 0.62)),
+            })
+            let pad = dialog_padding(s.panel, v.width(), v.height())
+            v.stack("modal", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+                v.describe_dialog()
+                // Only read-only surfaces dismiss on outside clicks.
+                if s.panel == "help" || s.panel == "details" || s.panel == "list" || s.panel == "commands" || s.panel == "alerts" {
+                    let clear = ui.Color.srgb(0, 0, 0, 0.0)
+                    let outside = v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), pad: ui.Insets.zero() })
+                    v.button_box("dismiss", "", .Fill, .Fill, outside, .Cancel)
+                }
+                v.col("position", ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                    draw_surface(s, mut v, true)
+                }
+            }
+        }
+    }
+}
+
+fn shortcut_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, label: ui.StyleId, body: ui.StyleId) {
+    let keycap = v.style(ui.Style {
+        bg: .Some(s.theme.surface), border: .Some(s.theme.border), border_w: 1.0,
+        color: .Some(s.theme.text), radius: 6.0, font: ui.Font { size_pt: 13.0 },
+        text_align: .Some(.Center), pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let keytext = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 13.0 }, text_align: .Some(.Center) })
+    v.row("title", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.text_box("heading", "Keyboard shortcuts", .Fill, .Hug, heading)
+        v.button_box("close", "Close", .Hug, .Hug, button, .Cancel)
+    }
+    v.scroll("keys", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+        let wide = v.width() >= 740.0
+        for row in 0..(if wide { 2u64 } else { 4u64 }) {
+            v.row("group-${row}", ui.Box { w: .Fill, gap: 28.0 }) { mut v =>
+                for col in 0..(if wide { 2u64 } else { 1u64 }) {
+                    let section = if wide { row * 2 + col } else { row }
+                    let names = ["Navigate", "Events", "Views & tools", "Calendar"]
+                    let entries = match section {
+                        0 => ["T|Today", "H / L|Previous or next period", "B / W|Previous or next day", "J / K|Next or previous event", "1 – 5|Switch calendar view", "Ctrl + = / −|Zoom timeline"]
+                        1 => ["N|New event", "Q|Quick create", "Enter|Open event", "Ctrl + Enter|Save", "Backspace|Review deletion", "Shift + J|Join meeting"]
+                        2 => ["/|Search", "F|Upcoming events", "X|Tasks", "I|Invitations", "R|Reminders", "Ctrl + K|Commands"]
+                        _ => ["G|Connections", "F5|Refresh", ",|Preferences", "F11|Fullscreen", "F1|Keyboard shortcuts", "Esc|Go back"]
+                    }
+                    v.col("section-${section}", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                        v.text("name", names[section], label)
+                        for entry in entries {
+                            let parts = entry.split("|")
+                            v.row(entry, ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                                v.text_box("description", parts[1], .Fill, .Hug, body)
+                                v.col("cap", ui.Box { w: .Hug, h: .Hug, style: keycap }) { mut v =>
+                                    v.text("key", parts[0], keytext)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

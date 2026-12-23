@@ -106,10 +106,13 @@ wait_text() {
         magick "$tmp/screen.png" -resize 150% "$tmp/ocr.png"
         tesseract "$tmp/ocr.png" stdout 2>/dev/null >"$tmp/text"
         if grep -Fiq "$expected" "$tmp/text"; then return 0; fi
+        magick "$tmp/screen.png" -resize 180% -colorspace Gray -threshold 45% -negate "$tmp/ocr.png"
+        tesseract "$tmp/ocr.png" stdout --psm 11 2>/dev/null >"$tmp/sparse"
+        if grep -Fiq "$expected" "$tmp/sparse"; then return 0; fi
         sleep .15
     done
     echo "Missing UI text: $expected" >&2
-    cat "$tmp/text" "$tmp/app.log" >&2
+    cat "$tmp/text" "$tmp/sparse" "$tmp/app.log" >&2
     return 1
 }
 key() { wtype -s 150 -k "$1" -s 100; sleep .3; }
@@ -117,7 +120,7 @@ heading_hash() {
     grim "$tmp/heading.png"
     magick "$tmp/heading.png" -crop 360x45+0+35 +repage gray:- | sha256sum | cut -d' ' -f1
 }
-wait_text 'No events'
+wait_text 'Nothing scheduled'
 swaymsg -t get_tree -r | /usr/bin/python3 -c '
 import json, sys
 def walk(node):

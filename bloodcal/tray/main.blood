@@ -34,7 +34,7 @@ pub fn main() -> u8 {
         // Keep the C callback reachable from the Blood entry point.
         action(0, 4)
         if Desktop.init(0, 0) == 0 { return 1 }
-        let icon = Desktop.icon(c"bloodcal", c"office-calendar", 0)
+        let icon = Desktop.icon(c"bloodcal", c"bloodcal", 0)
         if icon == 0 { return 1 }
         let menu = Desktop.menu()
         add(menu, c"Open BloodCal", 0)

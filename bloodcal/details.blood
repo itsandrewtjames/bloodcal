@@ -26,9 +26,9 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
     let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
     let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
     let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 16.0 } })
-    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 6.0 })
-    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), radius: 6.0 })
-    v.col("details-root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { bg: .Some(s.theme.bg) }) }) { mut v =>
+    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.col("details-root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.zero() }) { mut v =>
         if s.panel == "rsvp" {
             v.text("reply-heading", "Confirm response", title)
             v.text("reply-question", "Send ${s.response} for ${e.title}?", body)
@@ -38,17 +38,22 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
                 v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
             }
         } else {
-            v.text("details-title", e.title, title)
+            v.row("event-header", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                let marker = v.style(ui.Style { bg: .Some(view_event_color(e, s.theme)), radius: 3.0 })
+                v.rect("color", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 28.0 }, style: marker })
+                v.text_box("details-title", e.title, .Fill, .Hug, title)
+            }
             v.scroll("details-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
                 v.text("when-label", if e.task { "Due" } else { "When" }, label)
                 let time = if e.all_day { "All day" } else if e.end_time.is_empty() { e.time } else { "${e.time}–${e.end_time}" }
-                v.text("when", if e.task && day_no(e.date) == 0 { "No due date" } else { "${std.time.format_date(e.date)}  ${time}" }, body)
-                if !e.calendar.is_empty() { v.text("calendar-label", if e.task { "List" } else { "Calendar" }, label); v.text("calendar", e.calendar, body) }
-                if !e.location.is_empty() { v.text("location-label", "Location", label); v.text("location", e.location, body) }
+                v.text("when", if e.task && day_no(e.date) == 0 { "No due date" } else { "${std.time.weekday_short(std.time.weekday(e.date))}, ${std.time.month_long(e.date.month)} ${e.date.day.to_i64()}, ${e.date.year}   ·   ${time}" }, body)
+                if !e.calendar.is_empty() { v.text("calendar-label", if e.task { "List" } else { "Calendar" }, label); v.text_box("calendar", e.calendar, .Fill, .Hug, body) }
+                if !e.location.is_empty() { v.text("location-label", "Location", label); v.text_box("location", e.location, .Fill, .Hug, body) }
                 if !e.guests.is_empty() { v.text_box("guests", e.guests, .Fill, .Hug, body) }
                 if !e.notes.is_empty() { v.text("notes-label", "Notes and guests", label); v.text_box("notes", e.notes, .Fill, .Hug, body) }
                 if safe_meeting_url(e.meeting) {
-                    v.button_box("join", "Join meeting", .Hug, .Hug, active, .Join(e.meeting.clone()))
+                    join_shortcut(mut v)
+                    v.button_box("join", "Join meeting   Shift + J", .Hug, .Hug, active, .Join)
                 }
                 if e.can_reply {
                     v.text("rsvp-label", "Your response", label)
@@ -59,7 +64,8 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            v.row("details-actions", ui.Box { gap: 8.0 }) { mut v =>
+            v.row("details-actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.spacer("push", .Fill, .Hug)
                 if e.can_edit { v.button_box("edit", "Edit", .Hug, .Hug, active, .EditLinked) }
                 if e.task && e.remote && e.can_edit {
                     v.button_box("toggle", if e.done { "Reopen task" } else { "Complete task" }, .Hug, .Hug, active, .Toggle(s.selected))

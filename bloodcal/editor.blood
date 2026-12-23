@@ -169,17 +169,20 @@ fn editor_value(ed: Editor) -> Option<Event> {
 }
 
 fn draw_editor(s: State, mut v: ui.View<Msg>) {
-    let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
+    let label = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 13.0 } })
     let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
     let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 15.0 } })
-    let field = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), border: .Some(s.theme.border), border_w: 1.0, radius: 6.0 })
-    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 6.0 })
-    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), radius: 6.0 })
+    let field = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), border: .Some(s.theme.border), border_w: 1.0, pressed_border: .Some(s.theme.accent), pad: ui.Insets.xy(12.0, 9.0), radius: 8.0 })
+    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), pad: ui.Insets.xy(12.0, 7.0), radius: 8.0 })
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), pad: ui.Insets.xy(12.0, 7.0), radius: 8.0 })
     let spec = ui.FieldSpec { style: field }
-    v.col("edit-root", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { bg: .Some(s.theme.bg) }) }) { mut v =>
+    v.col("edit-root", ui.Box { h: .Fill, gap: 12.0, style: dialog_style(s.theme, mut v) }) { mut v =>
         v.text("edit-heading", if s.editor.original.task { "Task" } else if s.editing { "Edit event" } else { "New event" }, title)
         v.scroll("edit-scroll", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+            v.text("title-label", "Title", label)
+            v.text_field("edit-title", "Title", s.editor.title, spec, { move c => Msg.Editor(.Title(move c)) })
             if s.linked && !s.editing {
+                v.text("calendar-label", "Calendar", label)
                 v.col("destination", ui.Box { gap: 5.0 }) { mut v =>
                     v.button_box("local", "Local", .Hug, .Hug, if s.destination == 0 { active } else { button }, .Destination(0))
                     for i in 0..s.connected.len() {
@@ -196,20 +199,32 @@ fn draw_editor(s: State, mut v: ui.View<Msg>) {
                     v.button_box("task-list-${item.id}", item.name.clone(), .Hug, .Hug, if s.editor.task_list == item.id { active } else { button }, .TaskList(item.id.clone()))
                 }
             }
-            v.text("title-label", "Title", label)
-            v.text_field("edit-title", "Title", s.editor.title, spec, { move c => Msg.Editor(.Title(move c)) })
-            v.text("date-label", if s.editor.original.task { "Due date (YYYY-MM-DD, optional)" } else { "Date (YYYY-MM-DD)" }, label)
-            v.text_field("edit-date", "Date", s.editor.date, spec, { move c => Msg.Editor(.Date(move c)) })
-            if !s.editor.original.task {
-                v.text("end_date-label", "Last date (inclusive, optional)", label)
-                v.text_field("edit-end_date", "Last date (inclusive, optional)", s.editor.end_date, spec, { move c => Msg.Editor(.LastDate(move c)) })
-            }
+            v.row("date-row", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                    v.col("start", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("date-label", if s.editor.original.task { "Due date (YYYY-MM-DD, optional)" } else { "Date (YYYY-MM-DD)" }, label)
+                        v.text_field("edit-date", "Date", s.editor.date, spec, { move c => Msg.Editor(.Date(move c)) })
+                    }
+                    if !s.editor.original.task {
+                    v.col("end", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("end_date-label", "Through (optional)", label)
+                        v.text_field("edit-end_date", "Through (optional)", s.editor.end_date, spec, { move c => Msg.Editor(.LastDate(move c)) })
+                    }
+                    }
+                }
             v.button_box("all-day", if s.editor.all_day { "✓ All day" } else { "All day" }, .Hug, .Hug, if s.editor.all_day { active } else { button }, .Editor(.AllDay))
             if !s.editor.all_day {
-                v.text("time-label", "Start (HH:MM)", label)
-                v.text_field("edit-time", "Start time", s.editor.time, spec, { move c => Msg.Editor(.Time(move c)) })
-                v.text("end-label", "End (HH:MM, optional)", label)
-                v.text_field("edit-end", "End time", s.editor.end, spec, { move c => Msg.Editor(.End(move c)) })
+                v.row("time-row", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+                    v.col("start", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("time-label", "Start (HH:MM)", label)
+                        v.text_field("edit-time", "Start time", s.editor.time, spec, { move c => Msg.Editor(.Time(move c)) })
+                    }
+
+                    v.col("end", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        v.text("end-label", if s.destination > 0 || s.editor.original.remote { "End (HH:MM)" } else { "End (optional)" }, label)
+                        v.text_field("edit-end", "End time", s.editor.end, spec, { move c => Msg.Editor(.End(move c)) })
+                    }
+
+                }
             }
             if (!s.editor.all_day && s.editor.repeat.is_empty()) || !s.editor.zone.value.is_empty() {
                 v.row("zone-entry", ui.Box { gap: 6.0 }) { mut v =>
@@ -256,13 +271,14 @@ fn draw_editor(s: State, mut v: ui.View<Msg>) {
         if !s.notice.is_empty() { v.text_box("save-error", s.notice, .Fill, .Hug, label) }
         let error = editor_error(s.editor)
         if !error.is_empty() { v.text("edit-error", error, body) }
-        v.row("edit-actions", ui.Box { gap: 8.0 }) { mut v =>
-            v.button_box("save", "Save", .Hug, .Hug, active, .Save)
+        v.row("edit-actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if s.editing { v.button_box("delete", "Delete…", .Hug, .Hug, button, .Delete) }
+            v.spacer("action-gap", .Fill, .Hug)
             if (s.editor.original.remote || s.destination > 0) && !s.editor.notify_guests {
                 v.button_box("queue", "Save on next sync", .Hug, .Hug, button, .QueueSave)
             }
             v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
-            if s.editing { v.button_box("delete", "Delete", .Hug, .Hug, button, .Delete) }
+            v.button_box("save", if s.editing { "Save changes" } else { "Create" }, .Hug, .Hug, active, .Save)
         }
     }
 }

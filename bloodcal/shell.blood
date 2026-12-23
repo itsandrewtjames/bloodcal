@@ -1,6 +1,12 @@
 namespace bloodcal
 
+fn join_shortcut(mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 74 }, ui.Mods { shift: true }, .Join)
+    v.key(.Char { ch: 106 }, ui.Mods { shift: true }, .Join)
+}
+
 fn shortcuts(mut v: ui.View<Msg>) {
+    join_shortcut(mut v)
     let plain = ui.Mods {}
     v.key(.Char { ch: 61 }, ui.Mods { cmd: true }, .Setting(25))
     v.key(.Char { ch: 45 }, ui.Mods { cmd: true }, .Setting(24))
@@ -44,19 +50,25 @@ fn heading_text(s: State) -> str {
     "${std.time.month_long(s.day.month)} ${s.day.year}"
 }
 
-fn draw(s: State, mut v: ui.View<Msg>) {
+fn draw_surface(s: State, mut v: ui.View<Msg>, interactive: bool) {
     if !s.panel.is_empty() { v.key(.Escape, ui.Mods {}, .Cancel) }
     if s.panel == "edit" {
         v.key(.Enter, ui.Mods { cmd: true }, .Save)
         draw_editor(s, mut v)
         return
     }
-    let root = v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.all(18.0) })
+    let wide = v.width() >= 1140.0
+    let small = v.width() < 850.0
+    let inset = if s.panel.is_empty() { if small { 9.0 } else { 20.0 } } else { 22.0 }
+    let root = if s.panel.is_empty() { v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.xy(inset, 16.0) }) } else { dialog_style(s.theme, mut v) }
     let heading = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 23.0 } })
     let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
     let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 14.0 }, clip_children: true })
-    let btn = ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 6.0, font: ui.Font { size_pt: 14.0 }, pad: ui.Insets.all(7.0) }
-    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), ..btn.clone() })
+    let btn = ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), pressed_bg: .Some(s.theme.subtle), radius: 8.0, font: ui.Font { size_pt: 14.0 }, pad: ui.Insets.xy(if small { 6.0 } else { 12.0 }, 8.0) }
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), hover_bg: .Some(blend(s.theme.accent, s.theme.text, 0.3)), pressed_bg: .Some(blend(s.theme.accent, s.theme.bg, 0.16)), ..btn.clone() })
+    let quiet = v.style(ui.Style { bg: .Some(s.theme.bg), hover_bg: .Some(s.theme.surface), ..btn.clone() })
+    let tab = v.style(ui.Style { bg: .Some(blend(s.theme.bg, s.theme.accent, 0.095)), color: .Some(s.theme.text), ..btn.clone() })
+    let arrow = v.style(ui.Style { font: ui.Font { size_pt: 22.0 }, text_align: .Some(.Center), pad: ui.Insets.zero(), ..btn.clone() })
     let button = v.style(btn)
     v.col("root", ui.Box { h: .Fill, style: root, gap: 12.0 }) { mut v =>
         if !s.notice.is_empty() { v.text_box("notice", s.notice, .Fill, .Hug, label) }
@@ -85,19 +97,21 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         } else if s.panel == "connection" {
             v.key(.Enter, ui.Mods {}, .SyncCalendars)
             v.key(.Char { ch: 99 }, ui.Mods {}, .Link)
-            v.text("connection-title", "Calendar connections", heading)
-            v.text_box("connection-status", if s.linked { "Showing connected calendars" } else { "Connected calendars hidden" }, .Fill, .Hug, body)
-            v.text_box("connection-help", "Enter refreshes all sources. C shows or hides connected calendars.", .Fill, .Hug, body)
-            v.text("google-status", "Google · bloodcal google setup CLIENT.json then bloodcal google login", body)
-            v.text("dav-status", "CalDAV and iCloud setup · bloodcal dav", body)
-            v.text("feed-status", "WebCal · bloodcal subscribe NAME HTTPS_URL", body)
-            v.button_box("visibility", "Visible calendars", .Hug, .Hug, button, .Panel("visibility"))
-            v.button_box("outbox", "Pending changes", .Hug, .Hug, button, .Panel("outbox"))
-            v.button_box("open-calendar", "Sync now", .Hug, .Hug, active, .SyncCalendars)
-            v.button_box("toggle-connection", if s.linked { "Disconnect" } else { "Connect" }, .Hug, .Hug, button, .Link)
-            if s.linked { v.button_box("invitations", "Invitations", .Hug, .Hug, button, .Panel("invitations")) }
-            if s.linked { v.button_box("updates", "Meeting updates (${s.changes.len()})", .Hug, .Hug, button, .Panel("changes")) }
-            v.button_box("back", "Back to calendar", .Hug, .Hug, button, .Cancel)
+            v.scroll("connection-body", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.text("connection-title", "Calendar connections", heading)
+                v.text_box("connection-status", if s.linked { "Showing connected calendars" } else { "Connected calendars hidden" }, .Fill, .Hug, body)
+                v.text_box("connection-help", "Enter refreshes all sources. C shows or hides connected calendars.", .Fill, .Hug, body)
+                v.text("google-status", "Google · bloodcal google setup CLIENT.json then bloodcal google login", body)
+                v.text("dav-status", "CalDAV and iCloud setup · bloodcal dav", body)
+                v.text("feed-status", "WebCal · bloodcal subscribe NAME HTTPS_URL", body)
+                v.button_box("visibility", "Visible calendars", .Hug, .Hug, button, .Panel("visibility"))
+                v.button_box("outbox", "Pending changes", .Hug, .Hug, button, .Panel("outbox"))
+                v.button_box("open-calendar", "Sync now", .Hug, .Hug, active, .SyncCalendars)
+                v.button_box("toggle-connection", if s.linked { "Hide connected calendars" } else { "Show connected calendars" }, .Hug, .Hug, button, .Link)
+                if s.linked { v.button_box("invitations", "Invitations", .Hug, .Hug, button, .Panel("invitations")) }
+                if s.linked { v.button_box("updates", "Meeting updates (${s.changes.len()})", .Hug, .Hug, button, .Panel("changes")) }
+                v.button_box("back", "Back to calendar", .Hug, .Hug, button, .Cancel)
+            }
         } else if s.panel == "visibility" {
             draw_calendars(s, mut v, heading, button, active, body)
         } else if s.panel == "outbox" {
@@ -124,48 +138,52 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         } else if s.panel == "details" || s.panel == "rsvp" {
             draw_details(s, mut v)
         } else if s.panel == "help" {
-            v.text("heading", "BloodCal shortcuts", heading)
-            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search all calendars", "I     Invitations", "R     Review or snooze reminders", "Ctrl + / −     Timeline zoom", "G     Calendar connections and accounts", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
-                v.text(line, line, body)
-            }
-            v.button_box("close", "Back to calendar", .Hug, .Hug, active, .Cancel)
+            shortcut_guide(s, mut v, heading, button, label, body)
         } else if !s.panel.is_empty() {
             draw_list(s, mut v)
         } else {
-            shortcuts(mut v)
+            if interactive { shortcuts(mut v) }
             v.row("toolbar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("prev", "‹", .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, arrow, .Period(-1))
+                v.button_box("today", "Today", .Hug, .Hug, button, .Today)
+                v.button_box("next", "›", .Fixed { pt: 34.0 }, .Fixed { pt: 34.0 }, arrow, .Period(1))
+                v.spacer("title-gap", .Fixed { pt: 6.0 }, .Hug)
                 v.text_box("month", heading_text(s), .Fill, .Hug, heading)
                 v.on_drag({ ev => period_swipe(ev) })
-                v.button_box("prev", "Prev", .Hug, .Hug, button, .Period(-1))
-                v.button_box("today", "Today", .Hug, .Hug, button, .Today)
-                v.button_box("next", "Next", .Hug, .Hug, button, .Period(1))
-                v.button_box("weather", "Weather", .Hug, .Hug, button, .Weather)
-                v.button_box("quick", "Quick", .Hug, .Hug, button, .Quick)
-                v.button_box("new", "+ Event", .Hug, .Hug, active, .New)
+                if !small { v.button_box("quick", "Quick add", .Hug, .Hug, quiet, .Quick) }
+                v.button_box("search", "Search", .Hug, .Hug, button, .Panel("search"))
+                v.button_box("new", "+ New event", .Hug, .Hug, active, .New)
             }
-            v.row("navigation", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            v.row("navigation", ui.Box { gap: 2.0, align: .Center }) { mut v =>
                 let names = ["Day", "Week", "Month", "Year", "Big year"]
                 for i in 0..5u64 {
-                    v.button_box("view-${i}", names[i], .Hug, .Hug, if s.view == i+1 { active } else { button }, .View(i+1))
+                    v.button_box("view-${i}", names[i], .Hug, .Hug, if s.view == i+1 { tab } else { quiet }, .View(i+1))
                 }
                 v.spacer("gap", .Fill, .Hug)
-                v.button_box("list", "List", .Hug, .Hug, button, .Panel("list"))
-                v.button_box("tasks", "Tasks", .Hug, .Hug, button, .Panel("tasks"))
-                v.button_box("search", "Search", .Hug, .Hug, button, .Panel("search"))
-                v.button_box("settings", "Settings", .Hug, .Hug, button, .Panel("prefs"))
-                v.button_box("help", "?", .Hug, .Hug, button, .Panel("help"))
+                if small { v.button_box("quick", "Quick", .Hug, .Hug, quiet, .Quick) }
+                v.button_box("list", "Agenda", .Hug, .Hug, quiet, .Panel("list"))
+                v.button_box("tasks", "Tasks", .Hug, .Hug, quiet, .Panel("tasks"))
+                if !small { v.button_box("weather", "Weather", .Hug, .Hug, quiet, .Weather) }
+                v.button_box("settings", "Settings", .Hug, .Hug, quiet, .Panel("prefs"))
+                v.button_box("help", "?", .Hug, .Hug, quiet, .Panel("help"))
             }
-            draw_calendar(s, mut v)
+            let rail = wide && s.view <= 3
+            if rail {
+                v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+                    v.col("schedule", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_calendar(s, mut v) }
+                    day_agenda(s, mut v, button, label)
+                }
+            } else { draw_calendar(s, mut v) }
             v.row("status", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("date", std.time.format_date(s.day), label)
-                if s.selected < s.events.len() {
-                    let e = s.events[s.selected]
-                    v.button_box("open", view_event_label(e), .Fill, .Hug, button, .Open)
-                } else { v.text_box("empty", "No events", .Fill, .Hug, body) }
-                v.button_box("refresh", "Refresh", .Hug, .Hug, button, .Refresh)
+                if !small { v.text("date", "${std.time.weekday_long(std.time.weekday(s.day))}, ${std.time.month_short(s.day.month)} ${s.day.day.to_i64()}", label) }
+                if !rail && s.selected < s.events.len() {
+                    v.button_box("open", view_event_label(s.events[s.selected]), .Fill, .Hug, quiet, .Open)
+                } else { v.spacer("flex", .Fill, .Hug) }
+                if small { v.button_box("weather", "Weather", .Hug, .Hug, quiet, .Weather) }
+                v.button_box("refresh", "Refresh", .Hug, .Hug, quiet, .Refresh)
                 if s.linked && !s.changes.is_empty() { v.button_box("changes", "Updates (${s.changes.len()})", .Hug, .Hug, active, .Panel("changes")) }
                 if s.unanswered > 0 { v.button_box("pending", "Invitations (${s.unanswered})", .Hug, .Hug, active, .Panel("invitations")) }
-                v.button_box("link", "Connections", .Hug, .Hug, if s.linked { active } else { button }, .Panel("connection"))
+                v.button_box("link", "Calendars", .Hug, .Hug, button, .Panel("connection"))
             }
         }
     }

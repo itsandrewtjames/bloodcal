@@ -6,7 +6,7 @@ enum Msg {
     New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
     Cancel, Query(ui.FieldChange), Scope(bool), Following, Tick, Refresh, Link, Full,
     Step(i64), Open, Destination(u64), RemoveSelected,
-    Reply(str), SendReply, EditLinked, Join(str), Weather, Quick, Preview, Drop(u64, std.time.Date, i64), SyncCalendars
+    Reply(str), SendReply, EditLinked, Join, Weather, Quick, Preview, Drop(u64, std.time.Date, i64), SyncCalendars
 }
 
 struct State {
@@ -28,11 +28,15 @@ struct State {
     feeds: Vec<Event> = []
     local: Vec<Event>
     events: Vec<Event> = []
+    calendar_rows: Vec<Event> = []
+    calendar_day: Option<std.time.Date> = .None
+    calendar_index: u64 = 0
     linked: bool = false
     connected: Vec<Destination> = []
     destination: u64 = 0
     view: u64 = 3
     panel: str = ""
+    return_panel: str = ""
     query: ui.TextField = ui.TextField {}
     editor: Editor
     editing: bool = false
@@ -87,15 +91,23 @@ fn refresh(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     }
     if s.panel.is_empty() { rows = visible_segments(rows, start, end) }
     order_events(mut rows)
+    // Preserve the selected meeting when closing details or refreshing the cache.
+    let previous = if s.selected < s.events.len() && s.events[s.selected].remote &&
+        bloodcal.calendar.same_day(s.events[s.selected].date, s.day) {
+        s.events[s.selected].id.clone()
+    } else { "" }
     s.events = show_rows(rows, s.prefs, s.panel)
     s.selected = s.events.len()
     for i in 0..s.events.len() {
-        if bloodcal.calendar.same_day(s.events[i].date, s.day) { s.selected = i; break }
+        if !bloodcal.calendar.same_day(s.events[i].date, s.day) { continue }
+        if s.selected == s.events.len() { s.selected = i }
+        if previous.is_empty() || s.events[i].id == previous { s.selected = i; break }
     }
 }
 
 fn close_panel(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     s.panel = ""
+    s.return_panel = ""
     s.editing = false
     s.single = false
     s.following = false
@@ -105,6 +117,9 @@ fn close_panel(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
 
 fn begin_edit(mut s: State, index: u64) needs { std.sys.Process, std.sys.Env } {
     if index >= s.events.len() { return }
+    if s.panel == "list" || s.panel == "search" || s.panel == "tasks" || s.panel == "invitations" {
+        s.return_panel = s.panel.clone()
+    }
     s.selected = index
     let e = whole_event(s.events[index])
     if !e.undated && (!e.task || day_no(e.date) != 0) { s.day = e.date }
@@ -225,7 +240,16 @@ fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.St
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    if !(msg is .Tick) && !(msg is .SyncPoll) && !(msg is .Editor(_)) { s.notice = "" }
+    if !(msg is .Tick) && !(msg is .SyncPoll) && !(msg is .Editor(_)) {
+        if s.panel.is_empty() && s.calendar_day.is_none() &&
+            !(msg is .Move(_)) && !(msg is .View(_)) && !(msg is .Period(_)) &&
+            !(msg is .Step(_)) && !(msg is .Today) && !(msg is .Refresh) {
+            s.calendar_day = .Some(s.day)
+            s.calendar_index = s.selected
+            s.calendar_rows = s.events.clone()
+        }
+        s.notice = ""
+    }
     match move msg {
         .Move(n) => { s.day = std.time.add_days(s.day, n); refresh(mut s) }
         .Period(n) => {
@@ -277,9 +301,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if s.panel == "tasks" { s.task_lists = load_task_lists() }
             s.query.set("")
             if s.panel == "prefs" { s.query.set(s.prefs.quiet); s.zone_input.set(s.prefs.second_zone) }
-            else if s.panel == "commands" { cmds.focus(ui.key("root").child("command")) }
+            else if s.panel == "commands" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("command")) }
             else if s.panel != "help" { refresh(mut s) }
-            if s.panel == "search" { cmds.focus(ui.key("root").child("list-panel").child("query")) }
+            if s.panel == "search" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("list-panel").child("query")) }
         }
         .New => {
             if s.linked { s.connected = destinations() }
@@ -287,7 +311,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.editing = false
             s.destination = 0
             s.panel = "edit"
-            cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
+            cmds.focus(ui.key("window").child("modal").child("position").child("edit-root").child("edit-scroll").child("edit-title"))
         }
         .NewTask => {
             s.task_lists = load_task_lists()
@@ -298,7 +322,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             s.editing = false
             s.destination = 0
             s.panel = "edit"
-            cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
+            cmds.focus(ui.key("window").child("modal").child("position").child("edit-root").child("edit-scroll").child("edit-title"))
         }
         .ForgetWrite(id) => {
             if data_dir() is .Some(dir) {
@@ -401,12 +425,19 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
             else if s.panel == "rsvp" { s.panel = "details" }
             else if s.panel == "delete" || s.panel == "notify" { s.panel = "edit" }
+            else if !s.return_panel.is_empty() {
+                let previous = s.return_panel.clone()
+                close_panel(mut s)
+                s.panel = move previous
+                refresh(mut s)
+                if s.panel == "search" { cmds.focus(ui.key("window").child("modal").child("position").child("root").child("list-panel").child("query")) }
+            }
             else { close_panel(mut s) }
         }
         .Quick => {
             s.query.set("")
             s.panel = "quick"
-            cmds.focus(ui.key("root").child("quick-entry"))
+            cmds.focus(ui.key("window").child("modal").child("position").child("root").child("quick-entry"))
         }
         .Preview => {
             if quick_event(s.query.value, s.now) is .Some(item) {
@@ -433,12 +464,22 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 } else { s.notice = "Could not queue your response. Check pending changes." }
             }
         }
-        .Join(url) => {
-            if url.starts_with("https://") && url == s.editor.original.meeting {
+        .Join => {
+            let url = if s.panel == "details" { s.editor.original.meeting.clone() }
+                else if s.panel.is_empty() && s.selected < s.events.len() { s.events[s.selected].meeting.clone() }
+                else { "" }
+            if !safe_meeting_url(url) {
+                s.notice = if s.panel.is_empty() && s.selected >= s.events.len() { "Select a meeting first." }
+                    else { "This event has no usable meeting link." }
+            } else {
                 let cmd = std.sys.command("xdg-open")
-                std.sys.arg(mut cmd, url.clone())
+                std.sys.arg(mut cmd, url)
                 std.sys.timeout(mut cmd, 5000000000u64)
-                try { let _ = std.sys.Process.run(cmd)? } catch { _ => s.notice = "Could not open the meeting." }
+                let opened = try {
+                    let result = std.sys.Process.run(cmd)?
+                    !result.timed_out && (result.status is .Code { code: 0 })
+                } catch { _ => false }
+                if !opened { s.notice = "Could not open the meeting." }
             }
         }
         .Weather => s.notice = weather_report(s.day)
@@ -492,6 +533,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Tick => { tick(mut s); cmds.after(std.time.millis(30000), .Tick) }
         .Full => cmds.fullscreen()
     }
+    if s.panel.is_empty() { s.calendar_day = .None; s.calendar_rows.clear() }
     move cmds
 }
 
