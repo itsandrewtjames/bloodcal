@@ -20,20 +20,7 @@ struct DavHttp { status: str, body: str, location: str }
 fn dav_dir(dir: str) -> str { std.path.join(dir, "dav") }
 fn dav_path(dir: str, file: str) -> str { std.path.join(dav_dir(dir), file) }
 
-fn dav_read(dir: str) -> Option<DavStore> needs { std.sys.Fs } {
-    try {
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, "store.json"), 134217728)?
-        let text = bytes.to_str()?
-        .Some(std.json.decode<DavStore>(text)?)
-    } catch { _ => .None }
-}
-
 fn dav_accounts(dir: str) -> Option<Vec<DavStore>> needs { std.sys.Fs } {
-    let exists = try { std.sys.Fs.exists(dav_path(dir, "accounts.json"))? } catch { _ => return .None }
-    if !exists {
-        let .Some(store) = dav_read(dir) else { return .None }
-        return .Some([store])
-    }
     try {
         let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, "accounts.json"), 134217728)?
         let text = bytes.to_str()?
@@ -286,7 +273,8 @@ fn dav_setup(dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process
         return 2
     }
     let accounts = dav_accounts(dir) ?? []
-    let present = try { std.sys.Fs.exists(dav_path(dir, "accounts.json"))? || std.sys.Fs.exists(dav_path(dir, "store.json"))? } catch { _ => return 4 }
+    // Do not overwrite an unrecognized account's password on first setup.
+    let present = try { std.sys.Fs.exists(dav_path(dir, "accounts.json"))? || std.sys.Fs.exists(dav_path(dir, "password"))? } catch { _ => return 4 }
     if present && accounts.is_empty() {
         std.sys.Stdio.eprintln("CalDAV account storage needs repair.")
         return 4

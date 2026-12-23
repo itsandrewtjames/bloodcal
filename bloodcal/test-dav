@@ -175,17 +175,6 @@ export XDG_DATA_HOME="$root/data" PATH="$root/bin:$PATH" TZ=UTC
 printf 'pass\n' | "$root/harness" dav setup caldav "http://127.0.0.1:$port/" user
 [[ $(stat -c %a "$root/data/bloodcal/dav/password") == 600 ]]
 [[ $(stat -c %a "$root/data/bloodcal/dav/accounts.json") == 600 ]]
-python3 - "$root/data/bloodcal/dav" <<'PYLEGACY'
-import json, pathlib, sys
-directory = pathlib.Path(sys.argv[1])
-accounts = directory / "accounts.json"
-store = json.loads(accounts.read_text())["accounts"][0]
-store.pop("password_file", None)
-legacy = directory / "store.json"
-legacy.write_text(json.dumps(store))
-legacy.chmod(0o600)
-accounts.unlink()
-PYLEGACY
 "$root/harness" dav sync
 "$root/harness" dump | tee "$root/rows" | grep -F 'Meeting|false|false|true'
 grep -F 'Task|true|false|true' "$root/rows"
