@@ -15,6 +15,7 @@ Install Blood 0.0.19 and the [Linux build dependencies](bloodcal/README.md#build
 ```sh
 git clone https://github.com/itsandrewtjames/bloodcal.git
 cd bloodcal/bloodcal
+blood pkg fetch
 ./build-linux
 ./build-tray
 ./install-linux
@@ -29,7 +30,11 @@ Press **T** for today, **J** or **K** to move between events, and **Shift + J** 
 
 ![Event details over the calendar, using sample data](docs/event.png)
 
-On Omarchy, the calendar follows your desktop palette and the Papercraft icon changes with your theme. The Linux window uses EGL and OpenGL ES. See [feature coverage and known differences](bloodcal/PARITY.md) and [M1 Max measurements](bloodcal/PROFILE.md).
+On Omarchy, the running calendar and Papercraft icon follow your desktop palette. [Preview the light theme](docs/light.png). The Linux window uses EGL and OpenGL ES. See [feature coverage and known differences](bloodcal/PARITY.md) and [M1 Max measurements](bloodcal/PROFILE.md).
+
+## Source layout
+
+The [calendar application](bloodcal) and its [tray](bloodcal/tray) are written in Blood. The [graphics host](bloodcal/graphics) uses C and GLSL, and the tray has a small C callback. Shell scripts handle installation and the optional [Omarchy widget](bloodcal/widget) uses QML. GitHub’s [language list](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) does not currently recognize `.blood` files.
 
 ## Credits and license
 

@@ -184,6 +184,12 @@ test "month grid keeps the last days across week starts" {
 
 fn draw_month(s: State, mut v: ui.View<Msg>) {
     let label = v.style(ui.Style { color: .Some(blend(s.theme.text, s.theme.bg, 0.2)), font: ui.Font { size_pt: 13.0 }, text_align: .Some(.Center) })
+    let add = v.style(ui.Style {
+        bg: .Some(s.theme.subtle), color: .Some(s.theme.accent),
+        hover_bg: .Some(s.theme.accent), hover_color: .Some(s.theme.bg),
+        pressed_bg: .Some(s.theme.border), radius: 6.0, pad: ui.Insets.zero(),
+        text_align: .Some(.Center), font: ui.Font { size_pt: 18.0 },
+    })
     let more = v.style(ui.Style { bg: .Some(s.theme.subtle), radius: 5.0, hover_bg: .Some(s.theme.subtle), color: .Some(s.theme.accent), font: ui.Font { size_pt: 12.0 }, pad: ui.Insets.xy(5.0, 1.0), text_align: .Some(.Left) })
     let start = month_grid(s.day, s.prefs.week_start)
     let weeks = month_weeks(start, s.day)
@@ -224,7 +230,7 @@ fn draw_month(s: State, mut v: ui.View<Msg>) {
                         v.row("day-head", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }) { mut v =>
                             v.button_box("date", "${d.day.to_i64()}", .Fixed { pt: 28.0 }, .Fill, ds, .Move(view_delta(s.day, d)))
                             v.button_box("select", "", .Fill, .Fill, blank, .Move(view_delta(s.day, d)))
-                            if selected { v.button_box("add", "+", .Fixed { pt: 28.0 }, .Fill, more, .New) }
+                            if selected { v.button_box("add", "+", .Fixed { pt: 28.0 }, .Fill, add, .New) }
                         }
                         let shown = 0u64
                         for i in 0..s.events.len() {

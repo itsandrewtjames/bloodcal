@@ -58,18 +58,21 @@ fn parse_palette(contents: str) -> ui.Theme {
     }
 }
 
-/// Load the current Omarchy palette from its local state directory.
+fn light_palette(theme: ui.Theme) -> bool {
+    theme.bg.r + theme.bg.g + theme.bg.b > theme.text.r + theme.text.g + theme.text.b
+}
+
+/// Omarchy writes current/theme below ~/.local/state even with a custom XDG state directory.
 pub fn palette() -> ui.Theme needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
-    let root = if !state.is_empty() { state } else if !home.is_empty() { "${home}/.local/state" } else { "" }
-    if root.is_empty() { return dark_palette() }
-    let contents = try {
-        std.sys.Fs.read_text("${root}/omarchy/current/theme/colors.toml")?
-    } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    for root in ["${home}/.local/state", state] {
+        if root.is_empty() || root == "/.local/state" { continue }
+        let path = "${root}/omarchy/current/theme/colors.toml"
+        let contents = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
+        if theme_color(contents, "background").is_some() { return parse_palette(contents) }
     }
-    parse_palette(contents)
+    dark_palette()
 }
 
 test "valid theme colors accept uppercase and lowercase hex" {
@@ -99,4 +102,12 @@ fn blend(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
 
 fn panel_margin(width: f32, limit: f32) -> f32 {
     if width > limit + 40.0 { (width - limit) / 2.0 } else if width < 680.0 { 10.0 } else { 20.0 }
+}
+
+
+test "Omarchy window appearance follows the active palette" {
+    assert !light_palette(dark_palette())
+    let light = parse_palette("background = '#eff1f5'\nforeground = '#4c4f69'\naccent = '#1e66f5'\n")
+    assert light_palette(light)
+    assert light.accent == ui.Color.srgb(30, 102, 245, 1.0)
 }

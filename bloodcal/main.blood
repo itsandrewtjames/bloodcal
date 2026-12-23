@@ -47,6 +47,7 @@ struct State {
     response: str = ""
     linked_rows: Vec<Event> = []
     fetched: str = ""
+    theme_ticks: u64 = 0
     ticks: u64 = 0
     unanswered: u64 = 0
 }
@@ -218,7 +219,6 @@ fn move_period(day: std.time.Date, view: u64, n: i64) -> std.time.Date {
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     s.now = bloodcal.calendar.today()
     s.minute = reminder_now() % 1440
-    s.theme = palette()
     s.ticks += 1
     if s.panel.is_empty() && s.linked && s.ticks % 4 == 0 {
         s.fetched = ""
@@ -530,7 +530,13 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             if !write_prefs(s.prefs) { s.notice = "Connection preference could not be saved." }
             refresh(mut s)
         }
-        .Tick => { tick(mut s); cmds.after(std.time.millis(30000), .Tick) }
+        .Tick => {
+            s.theme = palette()
+            // Keep reminder and provider work on its original 30-second cadence.
+            if s.theme_ticks == 0 { tick(mut s) }
+            s.theme_ticks = (s.theme_ticks + 1) % 30
+            cmds.after(std.time.millis(1000), .Tick)
+        }
         .Full => cmds.fullscreen()
     }
     if s.panel.is_empty() { s.calendar_day = .None; s.calendar_rows.clear() }
@@ -568,7 +574,7 @@ pub fn main() -> u8 {
         if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
         refresh(mut state)
         provide { ui.WindowHost } {
-            let win = ui.Window.open(940.0, 690.0, "BloodCal", .Dark, .Standard {})
+            let win = ui.Window.open(940.0, 690.0, "BloodCal", if light_palette(state.theme) { .Light } else { .Dark }, .Standard {})
             if !win.is_open() { return 2u8 }
             defer win.close()
             let scene = ui.Scene.new<Msg>(940.0, 690.0)

@@ -9,6 +9,7 @@ BloodCal runs independently of OmaCal. Blood handles the calendar, editor, accou
 Use Blood 0.0.19, Clang with C23 support, Wayland, xkbcommon, XCB and RandR, EGL, OpenGL ES, HarfBuzz, Fontconfig and FreeType. Building the tray also requires GTK 3 and Ayatana AppIndicator. Run these commands from the bloodcal directory.
 
 ```sh
+blood pkg fetch
 ./build-linux
 ./build-tray
 ./install-linux
