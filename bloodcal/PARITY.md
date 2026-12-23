@@ -1,4 +1,4 @@
-# OmaCal 6.20.0 feature coverage
+# BloodCal feature coverage compared with OmaCal 6.20.0
 
 **Full parity remains open.** This Linux build runs without an OmaCal installation. The previous hybrid branch is preserved separately. Calendar and account code is Blood. The existing C graphics and tray bindings, shaders, shell launcher, system utilities and optional QML bar widget are still part of the distribution.
 

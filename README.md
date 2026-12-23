@@ -1,7 +1,38 @@
+<p align="center"><img src="bloodcal/bloodcal.svg" width="104" alt=""></p>
+
 # BloodCal
 
-A desktop calendar for Linux written in Blood. The native window draws through EGL and OpenGL ES. The calendar, editor, reminders, account clients and command line run without a webview.
+BloodCal is a native Linux calendar written in [Blood](https://github.com/anomalyco/blood). Plan your week, manage tasks, and open a video call from the keyboard. Use local calendars on their own or connect Google Calendar, iCloud, CalDAV, and WebCal feeds.
 
-[Build and use BloodCal](bloodcal/README.md) · [Feature coverage](bloodcal/PARITY.md) · [M1 Max profile](bloodcal/PROFILE.md)
+BloodCal is an independent fork of **[OmaCal](https://github.com/x3me/omacal)** by **Extreme Labs**. It runs without OmaCal installed.
 
-BloodCal is a fork of [OmaCal](https://github.com/x3me/omacal) by Extreme Labs. The [previous hybrid version](https://github.com/itsandrewtjames/omacal/tree/8ff27e642ccd3cb1da2e924be87cb93125db26f3) is preserved separately. See [LICENSE](LICENSE).
+![BloodCal month view with the selected day's agenda and upcoming events](docs/month.png)
+
+## Get started
+
+Install Blood 0.0.19 and the [Linux build dependencies](bloodcal/README.md#build-and-install), then run
+
+```sh
+git clone https://github.com/itsandrewtjames/bloodcal.git
+cd bloodcal/bloodcal
+./build-linux
+./build-tray
+./install-linux
+bloodcal
+```
+
+The installer uses `~/.local` by default. The [setup guide](bloodcal/README.md) covers account authorization, reminders, background sync, the command line, and importing local OmaCal data. Connected accounts require separate authorization.
+
+## Using BloodCal
+
+Press **T** for today, **J** or **K** to move between events, and **Shift + J** to open the selected meeting link. **F1** opens the shortcut guide. Event details and editing open over the calendar so you can keep your schedule in view.
+
+![Event details over the calendar, using sample data](docs/event.png)
+
+On Omarchy, the calendar follows your desktop palette and the Papercraft icon changes with your theme. The Linux window uses EGL and OpenGL ES. See [feature coverage and known differences](bloodcal/PARITY.md) and [M1 Max measurements](bloodcal/PROFILE.md).
+
+## Credits and license
+
+Thank you to **Extreme Labs and the [OmaCal contributors](https://github.com/x3me/omacal/graphs/contributors)** for the original calendar, its keyboard-driven workflows, and the open-source foundation for this fork. BloodCal is maintained separately. The [MIT license](LICENSE) retains the original copyright notice.
+
+The native graphics integration uses code from [Blood](https://github.com/anomalyco/blood) by Anomaly under its [MIT license](bloodcal/graphics/LICENSE). The [earlier hybrid implementation](https://github.com/itsandrewtjames/bloodcal/tree/8ff27e642ccd3cb1da2e924be87cb93125db26f3) remains in the fork’s history.

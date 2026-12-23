@@ -17,9 +17,13 @@ bloodcal
 
 The build runs Blood checks and tests in a temporary copy of the locked UI packages with the native renderer configured. The installer puts the launcher in ~/.local/bin, the executables in ~/.local/lib/bloodcal and the desktop entry in ~/.local/share/applications. For software rendering set BLOODCAL_RENDERER=software. Set BLOODCAL_GRAPHICS_DEBUG=1 to see the selected GPU.
 
+On Omarchy, `./install-icon` installs the Papercraft template for the launcher and tray. Omarchy redraws the icon when the palette changes. Other desktops can use the static SVG in the user pixmaps directory.
+
 ## Open your calendar
 
 Run `./run-linux` after building. If you installed the launcher, run `bloodcal`.
+
+The calendar stays visible behind dialogs. Press Escape to go back. Click outside the shortcut guide or event details to dismiss them. Clicking outside an event editor keeps the draft open.
 
 | Action | Keys |
 | --- | --- |
@@ -27,6 +31,7 @@ Run `./run-linux` after building. If you installed the launcher, run `bloodcal`.
 | Previous or next period | H or L, Page Up or Page Down |
 | Previous or next day | B or W, left or right arrow |
 | Previous or next event | K or J |
+| Open the selected meeting link from the calendar or event details | Shift+J |
 | Today | T or Home |
 | Create or quick create | N or Q |
 | Open, save, or go back | Enter, Ctrl+Enter, Esc |
@@ -115,7 +120,7 @@ After building both executables, run the following from this directory.
 
 ```sh
 set -e
-for test in test-cli test-commands test-transfer test-reminders test-google test-dav test-migrate test-desktop
+for test in test-cli test-commands test-transfer test-reminders test-google test-dav test-migrate test-desktop test-join
 do
     ./"$test"
 done
