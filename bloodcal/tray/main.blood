@@ -7,6 +7,7 @@ extern service Desktop {
     fn menu() -> u64 = "gtk_menu_new"
     fn item(label: std.ffi.CStr) -> u64 = "gtk_menu_item_new_with_label"
     fn append(menu: u64, item: u64) = "gtk_menu_shell_append"
+    fn bindIcon(icon: u64) = "tray_bind_icon"
     fn bind(item: u64, action: u64) = "tray_bind"
     fn show(menu: u64) = "gtk_widget_show_all"
     fn attach(icon: u64, menu: u64) = "app_indicator_set_menu"
@@ -17,9 +18,9 @@ extern service Desktop {
 
 @c_fn("tray_action")
 pub fn action(item: u64, code: u64) needs { Desktop } {
-    if code == 0 { let _ = Desktop.spawn(c"bloodcal", 0) }
-    else if code == 1 { let _ = Desktop.spawn(c"bloodcal --quick-add", 0) }
-    else if code == 2 { let _ = Desktop.spawn(c"bloodcal sync", 0) }
+    if code == 0 { let _ = Desktop.spawn(c"run-linux --tray-open", 0) }
+    else if code == 1 { let _ = Desktop.spawn(c"run-linux --quick-add", 0) }
+    else if code == 2 { let _ = Desktop.spawn(c"run-linux sync", 0) }
     else if code == 3 { Desktop.quit() }
 }
 
@@ -43,6 +44,7 @@ pub fn main() -> u8 {
         add(menu, c"Quit tray", 3)
         Desktop.show(menu)
         Desktop.attach(icon, menu)
+        Desktop.bindIcon(icon)
         Desktop.status(icon, 1)
         Desktop.run()
         0u8

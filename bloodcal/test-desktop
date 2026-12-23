@@ -29,13 +29,13 @@ for name in omacal bloodcal-engine; do
     printf '#!/bin/sh\nprintf "unexpected service: %%s\\n" "$0" >> "$BLOODCAL_TEST_TMP/services.log"\nexit 1\n' > "$tmp/bin/$name"
     chmod +x "$tmp/bin/$name"
 done
-cat > "$tmp/bin/bloodcal" <<'SH'
+cat > "$tmp/bin/run-linux" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$BLOODCAL_TEST_TMP/tray.log"
-if [ "${1:-}" = sync ]; then exit 1; fi
+if [ "${1:-}" = sync ] || [ "${1:-}" = --tray-open ]; then exit 0; fi
 exec "$BLOODCAL_TEST_ROOT/bloodcal" "$@"
 SH
-chmod +x "$tmp/bin/bloodcal"
+chmod +x "$tmp/bin/run-linux"
 cat > "$tmp/sway.conf" <<'CONF'
 output * mode 1280x800
 seat * hide_cursor 1000
@@ -66,6 +66,9 @@ if sys.argv[1] == "watch":
 else:
     item, item_path = open(tmp + "/tray-item").read().splitlines()
     obj = bus.get_object(item, item_path)
+    if sys.argv[1] == "Activate":
+        dbus.Interface(obj, "org.kde.StatusNotifierItem").Activate(dbus.Int32(10), dbus.Int32(20))
+        sys.exit(0)
     props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
     menu_path = str(props.Get("org.kde.StatusNotifierItem", "Menu"))
     menu = dbus.Interface(bus.get_object(item, menu_path), "com.canonical.dbusmenu")
@@ -206,6 +209,12 @@ tray=$!
 pids+=("$tray")
 for _ in {1..40}; do [[ -s $tmp/tray-item ]] && break; sleep .1; done
 [[ -s $tmp/tray-item ]] || { cat "$tmp/tray-process.log" "$tmp/watcher.log" >&2; echo 'Tray registration failed' >&2; exit 1; }
+for action in Activate 'Open BloodCal'; do
+    : > "$tmp/tray.log"
+    /usr/bin/python3 "$tmp/watcher.py" "$action"
+    for _ in {1..20}; do grep -Fxq -- --tray-open "$tmp/tray.log" && break; sleep .1; done
+    grep -Fxq -- --tray-open "$tmp/tray.log"
+done
 /usr/bin/python3 "$tmp/watcher.py" 'Quick create'
 wait_text 'Quick create'
 grep -Fxq -- '--quick-add' "$tmp/tray.log"

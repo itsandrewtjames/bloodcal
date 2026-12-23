@@ -106,7 +106,7 @@ The sync process refreshes the accounts before submitting pending writes. A fail
 
 Run `bloodcal skill install` to link the packaged Codex skill under $CODEX_HOME/skills or ~/.codex/skills. Reinstalling the app refreshes the linked instructions. An existing unrelated skill is preserved.
 
-Run `bloodcal tray` for the menu. The window checks reminders every 30 seconds. On Omarchy, reminder cards offer **Open event** and **Snooze 5m**. **Join meeting** appears first when the event has a supported HTTPS meeting link. Clicking the card runs its first action. Opening a reminder launches a separate BloodCal window for that occurrence. Snoozing affects only that occurrence.
+Run `bloodcal tray` to show the tray icon. On Omarchy, left-click to open or focus BloodCal and right-click for the menu. The window checks reminders every 30 seconds. On Omarchy, reminder cards offer **Open event** and **Snooze 5m**. **Join meeting** appears first when the event has a supported HTTPS meeting link. Clicking the card runs its first action. Opening a reminder launches a separate BloodCal window for that occurrence. Snoozing affects only that occurrence.
 
 Actions work for recent reminders (up to 24 hours). BloodCal looks up meeting links in the current calendar cache when you click. If Omarchy’s notification helper is unavailable, BloodCal falls back to `notify-send` without the buttons.
 

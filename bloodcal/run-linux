@@ -19,8 +19,15 @@ if [[ ${1:-} == skill ]]; then
     exit 0
 fi
 if [[ ${1:-} == tray ]]; then
+    # Route tray actions through this install's launcher, including focus handling.
     export PATH="$here:$PATH"
     exec "$here/bloodcal-tray"
+fi
+if [[ ${1:-} == --tray-open ]]; then
+    shift
+    if [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v omarchy-launch-or-focus >/dev/null; then
+        exec omarchy-launch-or-focus '^bloodcal$' -- "$here/run-linux"
+    fi
 fi
 case ${BLOODCAL_RENDERER:-auto} in
     auto) ;;
