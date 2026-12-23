@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+python3 - <<'PY'
+import json
+import os
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory() as directory:
+    env = {**os.environ, "XDG_DATA_HOME": directory}
+
+    def call(*args, status=0):
+        result = subprocess.run(["./run-linux", *args, "--json"], env=env, text=True, capture_output=True)
+        assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
+        payload = json.loads(result.stdout)
+        assert payload["ok"] == (status == 0), payload
+        return payload.get("data", payload.get("error"))
+
+    created = call("events", "create", "--title", "Planning", "--date", "2026-12-23",
+                   "--start", "09:00", "--end", "10:00", "--repeat", "weekly",
+                   "--until", "2027-02-01", "--location", "Office")
+    assert created["eventId"] == 1 and created["recurring"]
+    rows = call("events", "list", "--from", "2026-12-23", "--to", "2026-12-31")
+    assert [row["date"] for row in rows] == ["2026-12-23", "2026-12-30"]
+    assert call("events", "show", "1")["title"] == "Planning"
+    call("events", "delete", "1", status=2)
+    call("events", "update", "1", "--title", "Changed", "--scope", "this",
+         "--occurrence", str(rows[1]["startMs"]))
+    rows = call("events", "list", "--from", "2026-12-23", "--to", "2026-12-31")
+    assert [row["title"] for row in rows] == ["Planning", "Changed"]
+    task = call("tasks", "add", "Pay bill", "--due", "2026-12-25")
+    call("tasks", "done", str(task["id"]))
+    assert call("tasks") == []
+    assert call("tasks", "--all")[0]["completed"]
+    call("tasks", "reopen", str(task["id"]))
+    assert call("search", "location: Office")["events"][0]["title"] == "Planning"
+    assert call("search", "pay")["tasks"][0]["summary"] == "Pay bill"
+    assert call("calendars")[0]["name"] == "Local"
+    assert call("doctor")["local"]
+    call("agenda", "--days", "0", status=2)
+    call("events", "create", "--title", "Invalid", "--date", "2026-02-30", "--all-day", status=2)
+    call("events", "create", "--title", "Invalid", "--date", "2026-12-23", "--all-day", "--guest", "a@b", status=2)
+    changed_id = rows[1]["eventId"]
+    assert changed_id != created["eventId"]
+    call("events", "delete", "1", "--scope", "all")
+    call("events", "update", "1", "--title", "Wrong row", status=4)
+    assert call("events", "show", str(changed_id))["title"] == "Changed"
+    call("events", "delete", str(changed_id))
+    call("tasks", "done", str(task["id"]))
+    removed = subprocess.run(["./run-linux", "remove", str(task["id"])], env=env)
+    assert removed.returncode == 0
+    added = call("events", "create", "--title", "New", "--date", "2026-12-23", "--all-day")
+    assert added["eventId"] > task["id"]
+    call("events", "show", str(task["id"]), status=4)
+print("Local command smoke tests passed")
+PY

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+python3 - <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+binary = Path("run-linux").resolve()
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    env = dict(os.environ, XDG_DATA_HOME=str(root / "original"),
+               PATH=f"{root}:{os.environ['PATH']}")
+
+    def run(*args, status=0):
+        p = subprocess.run([binary, *args], cwd=root, env=env, capture_output=True, text=True)
+        assert p.returncode == status, (args, p.returncode, p.stdout, p.stderr)
+        return p.stdout
+
+    run("events", "create", "--title", "Project, review", "--date", "2028-02-29",
+        "--start", "09:00", "--end", "09:30", "--repeat", "weekly", "--until", "2028-03-08")
+    run("tasks", "add", "Prepare notes", "--due", "2028-02-28")
+    data = run("export")
+    assert "BEGIN:VTODO" in data and "RRULE:FREQ=WEEKLY" in data
+    feed = root / "calendar.ics"
+    feed.write_text(data)
+    env["XDG_DATA_HOME"] = str(root / "other")
+    run("import", feed.name)
+    run("import", feed.name)
+    assert len(run("list").splitlines()) == 2
+    events = json.loads(run("events", "list", "--from", "2028-02-29", "--to", "2028-03-08", "--json"))
+    assert [r["title"] for r in events["data"]] == ["Project, review"] * 2
+
+    curl = root / "curl"
+    curl.write_text('#!/bin/sh\ncat calendar.ics\n')
+    curl.chmod(0o700)
+    run("subscribe", "Team", "http://calendar.example.test", status=2)
+    run("subscribe", "Team", "https://calendar.example.test")
+    assert run("subscriptions").strip() == "Team"
+    cache = root / "other/bloodcal/subscriptions/store.json"
+    before = cache.read_bytes()
+    feed.write_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\n")
+    run("sync", status=4)
+    assert cache.read_bytes() == before
+    run("import", feed.name, status=1)
+    assert len(run("list").splitlines()) == 2
+    run("unsubscribe", "Team")
+    assert "No WebCal subscriptions" in run("subscriptions")
+print("Calendar transfer tests passed")
+PY

@@ -1,100 +1,391 @@
 namespace bloodcal
 
-@derive(Copy, Eq)
-enum Msg { Move(i64), Month(i64), Today }
+enum Msg {
+    Setting(u64), Command(u64), Move(i64), Period(i64), Today, Pick(std.time.Date), View(u64), Panel(str),
+    New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
+    Cancel, Query(ui.FieldChange), Scope(bool), Tick, Refresh, Link, Full,
+    Step(i64), Open, Destination(u64), RemoveSelected,
+    Reply(str), SendReply, EditLinked, Join(str), Weather, Quick, Preview, Drop(u64, std.time.Date, i64)
+}
 
 struct State {
     day: std.time.Date
+    minute: i64 = 0
+    prefs: Preferences = Preferences {}
     now: std.time.Date
     theme: ui.Theme
-    events: Vec<Event>
+    feeds: Vec<Event> = []
+    local: Vec<Event>
+    events: Vec<Event> = []
+    linked: bool = false
+    connected: Vec<BridgeCalendar> = []
+    destination: u64 = 0
+    view: u64 = 3
+    panel: str = ""
+    query: ui.TextField = ui.TextField {}
+    editor: Editor
+    editing: bool = false
+    single: bool = false
+    selected: u64 = 0
+    notice: str = ""
+    response: str = ""
+    linked_rows: Vec<Event> = []
+    fetched: str = ""
+    ticks: u64 = 0
 }
 
-fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .Move(n) => s.day = bloodcal.calendar.shift_day(s.day, n)
-        .Month(n) => s.day = bloodcal.calendar.shift_month(s.day, n)
-        .Today => s.day = s.now
+fn refresh(mut s: State) needs { std.sys.Process } {
+    let start = bloodcal.calendar.grid_start(s.day)
+    let end = std.time.add_days(start, 41)
+    if s.view == 2 && (s.prefs.rolling || s.prefs.week_days != 7) {
+        start = s.day
+        end = std.time.add_days(s.day, s.prefs.week_days.to_i64()-1)
+    }
+    if (s.view >= 4 && s.panel != "list") || s.panel == "search" || s.panel == "tasks" {
+        start = std.time.Date { year: s.day.year, month: 1, day: 1 }
+        end = std.time.Date { year: s.day.year, month: 12, day: 31 }
+    } else if s.panel == "list" {
+        start = s.day
+        end = std.time.add_days(start, 89)
+    }
+    let rows = expand(s.local, start, end)
+    for e in expand(s.feeds, start, end) { rows.push(Event { read_only: true, ..e.clone() }) }
+    if s.linked {
+        let span = "${day_no(start)}-${day_no(end)}-${s.panel}"
+        if s.fetched != span {
+            s.linked_rows.clear()
+            s.fetched = ""
+            if linked_events(start, end) is .Some(items) {
+                for e in items { s.linked_rows.push(Event { remote: true, ..e.clone() }) }
+                s.fetched = span.clone()
+            } else { s.notice = "OmaCal unavailable. Showing local events only." }
+            if linked_tasks() is .Some(tasks) {
+                for e in tasks {
+                    if s.panel == "tasks" || (day_no(e.date) >= day_no(start) && day_no(e.date) <= day_no(end)) {
+                        s.linked_rows.push(Event { remote: true, ..e.clone() })
+                    }
+                }
+            }
+        }
+        for e in s.linked_rows { rows.push(e.clone()) }
+    }
+    order_events(mut rows)
+    s.events = show_rows(rows, s.prefs, s.panel)
+    s.selected = s.events.len()
+    for i in 0..s.events.len() {
+        if bloodcal.calendar.same_day(s.events[i].date, s.day) { s.selected = i; break }
+    }
+}
+
+fn close_panel(mut s: State) needs { std.sys.Process } {
+    s.panel = ""
+    s.editing = false
+    s.single = false
+    s.destination = 0
+    refresh(mut s)
+}
+
+fn begin_edit(mut s: State, index: u64) needs { std.sys.Process } {
+    if index >= s.events.len() { return }
+    s.selected = index
+    let e = s.events[index]
+    if !e.remote || !e.task || day_no(e.date) != 0 { s.day = e.date }
+    s.editing = true
+    s.single = false
+    s.destination = 0
+    if e.read_only {
+        s.editor = edit_event(e)
+        s.panel = "details"
+        return
+    }
+    if e.remote {
+        s.editor = edit_event(load_details(e))
+        s.panel = "details"
+        return
+    } else if !e.repeat.is_empty() {
+        s.panel = "scope"
+        return
+    } else { s.editor = edit_event(e) }
+    s.panel = "edit"
+}
+
+fn saved_rows(fallback: Vec<Event>) -> Vec<Event> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if data_dir() is .Some(dir) {
+        if load_events(std.path.join(dir, "events.json")) is .Some(rows) { return rows }
+    }
+    fallback.clone()
+}
+
+fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let replacement: Option<Event> = .None
+    if !deleting {
+        let .Some(item) = editor_value(s.editor) else { return }
+        replacement = .Some(item)
+    }
+    let e = s.editor.original
+    if e.read_only { return }
+    if e.remote || s.destination > 0 {
+        if e.remote && (!s.linked || !e.can_edit) { return }
+        if e.remote && !linked_unchanged(e) {
+            s.notice = "This event changed or is no longer editable. Refresh before trying again."
+            s.fetched = ""
+            return
+        }
+        let ok = false
+        if deleting { ok = linked_delete(e) }
+        else if replacement is .Some(item) {
+            if e.remote && item.repeat != e.repeat {
+                s.notice = "Change a linked repeat rule in OmaCal."
+                return
+            }
+            if !item.reminder.is_empty() {
+                s.notice = "OmaCal manages linked reminders. Clear the reminder field to continue."
+                return
+            }
+            if s.destination > 0 {
+                ok = linked_create(item, "${s.connected[s.destination-1].id}")
+            } else { ok = linked_update(item) }
+        }
+        s.fetched = ""
+        if !ok {
+            s.notice = "OmaCal did not confirm this change. Refresh before retrying."
+            return
+        }
+    } else {
+        let idx = if s.editing { e.source } else { s.local.len() }
+        let updated = apply_edit(s.local, idx, e.date, s.single, replacement)
+        if !commit_local(s.local, updated) {
+            s.notice = "Save failed or data changed. Cancel and refresh before retrying."
+            return
+        }
+        s.local = saved_rows(updated)
+    }
+    if replacement is .Some(item) { s.day = item.date }
+    close_panel(mut s)
+}
+
+fn toggle_task(mut s: State, index: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if index >= s.events.len() { return }
+    let e = s.events[index]
+    if !e.task || e.read_only { return }
+    if e.remote {
+        if linked_complete(Event { done: !e.done, ..e.clone() }) {
+            s.fetched = ""
+            s.panel = "tasks"
+            refresh(mut s)
+        } else { s.notice = "Could not change this task. Refresh to check its status." }
+        return
+    }
+    let changed = Event { done: !e.done, repeat: "", until: "", excluded: "", ..e.clone() }
+    let rows = apply_edit(s.local, e.source, e.date, true, .Some(changed))
+    if commit_local(s.local, rows) { s.local = saved_rows(rows); refresh(mut s) }
+    else { s.notice = "Task changed elsewhere or could not be saved. Refresh and retry." }
+}
+
+fn move_period(day: std.time.Date, view: u64, n: i64) -> std.time.Date {
+    if view == 1 { std.time.add_days(day, n) }
+    else if view == 2 { std.time.add_days(day, 7 * n) }
+    else if view == 3 { std.time.add_months(day, n) }
+    else { std.time.add_months(day, 12 * n) }
+}
+
+fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    s.now = bloodcal.calendar.today()
+    s.minute = reminder_now() % 1440
+    s.theme = palette()
+    s.ticks += 1
+    if s.panel.is_empty() && s.linked && s.ticks % 4 == 0 {
+        s.fetched = ""
+        refresh(mut s)
+    }
+    if s.panel.is_empty() {
+        if data_dir() is .Some(dir) {
+            if load_events(std.path.join(dir, "events.json")) is .Some(rows) {
+                if encode_events(rows) != encode_events(s.local) {
+                    s.local = move rows
+                    refresh(mut s)
+                }
+            }
+        }
+    }
+    if s.prefs.reminders {
+        let due = expand(s.local, std.time.add_days(s.now, -1), std.time.add_days(s.now, 8))
+        let alerts = Vec.new<Event>()
+        for e in due {
+            if !e.reminder.is_empty() && (s.prefs.quiet.is_empty() || !std.text.lower(e.title).contains(std.text.lower(s.prefs.quiet))) {
+                alerts.push(e.clone())
+            }
+        }
+        check_reminders(alerts)
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !(msg is .Tick) && !(msg is .Editor(_)) { s.notice = "" }
+    match move msg {
+        .Move(n) => { s.day = std.time.add_days(s.day, n); refresh(mut s) }
+        .Period(n) => {
+            s.day = if s.view == 2 { std.time.add_days(s.day, s.prefs.week_days.to_i64() * n) }
+                else { move_period(s.day, s.view, n) }
+            refresh(mut s)
+        }
+        .Setting(i) => {
+            if i <= 5 { s.prefs.default_view = i }
+            else if i <= 17 { s.prefs.week_days = i-10 }
+            else if i == 20 { s.prefs.rolling = !s.prefs.rolling }
+            else if i == 21 { s.prefs.hide_done = !s.prefs.hide_done }
+            else if i == 22 { s.prefs.combine = !s.prefs.combine }
+            else if i == 23 { s.prefs.reminders = !s.prefs.reminders }
+        }
+        .Command(i) => {
+            let action: Msg = match i {
+                0 => .New
+                1 => .Quick
+                2 => .NewTask
+                3 => .Panel("search")
+                4 => .Panel("tasks")
+                5 => .Panel("list")
+                6 => .Today
+                12 => .Panel("prefs")
+                13 => .Panel("help")
+                _ => .View(i-6)
+            }
+            cmds.send(move action)
+        }
+        .Today => { s.day = bloodcal.calendar.today(); s.now = s.day; close_panel(mut s) }
+        .Pick(d) => { s.day = d; s.view = 1; close_panel(mut s) }
+        .View(n) => { s.view = n; close_panel(mut s) }
+        .Panel(name) => {
+            s.panel = move name
+            s.query.set("")
+            if s.panel == "prefs" { s.query.set(s.prefs.quiet) }
+            else if s.panel == "commands" { cmds.focus(ui.key("root").child("command")) }
+            else if s.panel != "help" { refresh(mut s) }
+            if s.panel == "search" { cmds.focus(ui.key("root").child("list-panel").child("query")) }
+        }
+        .New => {
+            s.editor = new_editor(s.day)
+            s.editing = false
+            s.destination = 0
+            s.panel = "edit"
+            cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
+        }
+        .NewTask => {
+            s.editor = new_editor(s.day)
+            s.editor.original.task = true
+            s.editing = false
+            s.destination = 0
+            s.panel = "edit"
+            cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
+        }
+        .Drop(i, d, hour) => preview_drop(mut s, i, d, hour)
+        .Edit(i) => begin_edit(mut s, i)
+        .Open => { let i = s.selected; begin_edit(mut s, i) }
+        .RemoveSelected => {
+            let i = s.selected
+            begin_edit(mut s, i)
+            if s.panel == "edit" { s.panel = "delete" }
+        }
+        .Step(n) => {
+            let i = s.selected.to_i64() + n
+            if i >= 0 && i < s.events.len().to_i64() {
+                s.selected = i.to_u64()
+                s.day = s.events[s.selected].date
+            } else { s.day = std.time.add_days(s.day, n); refresh(mut s) }
+        }
+        .Scope(single) => {
+            let instance = s.events[s.selected]
+            s.single = single
+            if single {
+                s.editor = edit_event(Event { repeat: "", until: "", excluded: "", ..instance.clone() })
+            } else { s.editor = edit_event(s.local[instance.source]) }
+            s.panel = "edit"
+        }
+        .Toggle(i) => toggle_task(mut s, i)
+        .Editor(change) => update_editor(mut s.editor, move change)
+        .Query(change) => { let _ = s.query.apply_change(change) }
+        .Destination(i) => {
+            if i <= s.connected.len() { s.destination = i }
+        }
+        .Save => save_change(mut s, false)
+        .Delete => s.panel = "delete"
+        .Confirm => save_change(mut s, true)
+        .Cancel => {
+            if s.panel == "prefs" {
+                s.prefs.quiet = s.query.value.trim().clone()
+                if !write_prefs(s.prefs) { s.notice = "Preferences could not be saved." }
+                close_panel(mut s)
+            }
+            else if s.panel == "rsvp" { s.panel = "details" }
+            else if s.panel == "delete" { s.panel = "edit" }
+            else { close_panel(mut s) }
+        }
+        .Quick => {
+            s.query.set("")
+            s.panel = "quick"
+            cmds.focus(ui.key("root").child("quick-entry"))
+        }
+        .Preview => {
+            if quick_event(s.query.value, s.now) is .Some(item) {
+                s.editor = edit_event(item)
+                s.editing = false
+                s.destination = 0
+                s.panel = "edit"
+            } else { s.notice = "Check the date, time and title." }
+        }
+        .EditLinked => {
+            if s.editor.original.remote && s.editor.original.can_edit { s.panel = "edit" }
+        }
+        .Reply(answer) => {
+            if s.editor.original.can_reply { s.response = move answer; s.panel = "rsvp" }
+        }
+        .SendReply => {
+            if s.panel == "prefs" {
+                s.prefs.quiet = s.query.value.trim().clone()
+                if !write_prefs(s.prefs) { s.notice = "Preferences could not be saved." }
+                close_panel(mut s)
+            }
+            else if s.panel == "rsvp" && s.editor.original.can_reply {
+                if linked_rsvp(s.editor.original, s.response) {
+                    s.fetched = ""
+                    close_panel(mut s)
+                    s.notice = "Response submitted."
+                } else { s.notice = "OmaCal did not confirm your response. Check it before retrying." }
+            }
+        }
+        .Join(url) => {
+            if url.starts_with("https://") && url == s.editor.original.meeting {
+                let cmd = std.sys.command("xdg-open")
+                std.sys.arg(mut cmd, url.clone())
+                std.sys.timeout(mut cmd, 5000000000u64)
+                try { let _ = std.sys.Process.run(cmd)? } catch { _ => s.notice = "Could not open the meeting." }
+            }
+        }
+        .Weather => s.notice = linked_weather()
+        .Refresh => {
+            s.fetched = ""
+            if data_dir() is .Some(dir) {
+                s.feeds = subscribed_events(dir)
+                if load_events(std.path.join(dir, "events.json")) is .Some(rows) {
+                    s.local = move rows
+                    refresh(mut s)
+                } else { s.notice = "Could not reload local events." }
+            }
+        }
+        .Link => {
+            s.fetched = ""
+            s.linked_rows.clear()
+            if s.linked { s.connected.clear(); s.linked = false }
+            else if linked_calendars() is .Some(calendars) {
+                s.connected = move calendars
+                s.linked = true
+            } else { s.notice = "Could not load OmaCal. Check that its CLI is installed and configured." }
+            close_panel(mut s)
+        }
+        .Tick => { tick(mut s); cmds.after(std.time.millis(30000), .Tick) }
+        .Full => cmds.fullscreen()
     }
     move cmds
-}
-
-fn count_on(events: Vec<Event>, d: std.time.Date) -> u64 {
-    let count = 0u64
-    for e in events {
-        if bloodcal.calendar.same_day(d, e.date) { count += 1 }
-    }
-    count
-}
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.all(24.0) })
-    let heading = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
-    let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
-    let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 15.0 } })
-    let center = v.style(ui.Style { color: .Some(s.theme.text), text_align: .Some(.Center) })
-    let cell = ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 7.0, text_align: .Some(.Center), font: ui.Font { size_pt: 16.0 } }
-    let standard = v.style(cell.clone())
-    let selected = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), ..cell.clone() })
-    let today_style = v.style(ui.Style { border_w: 2.0, border: .Some(s.theme.accent), ..cell.clone() })
-    let outside = v.style(ui.Style { bg: .Some(s.theme.bg), opacity: 0.56, ..cell })
-    let start = bloodcal.calendar.grid_start(s.day)
-    let delta = std.time.days_from_civil(start) - std.time.days_from_civil(s.day)
-    v.key(.Left, ui.Mods {}, .Move(-1))
-    v.key(.Right, ui.Mods {}, .Move(1))
-    v.key(.Up, ui.Mods {}, .Move(-7))
-    v.key(.Down, ui.Mods {}, .Move(7))
-    v.key(.PageUp, ui.Mods {}, .Month(-1))
-    v.key(.PageDown, ui.Mods {}, .Month(1))
-    v.key(.Home, ui.Mods {}, .Today)
-    v.col("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
-        v.row("toolbar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text_box("month", "${std.time.month_long(s.day.month)} ${s.day.year}", .Fill, .Hug, heading)
-            v.button_box("prev", "Prev", .Hug, .Hug, standard, .Month(-1))
-            v.button_box("today", "Today", .Hug, .Hug, standard, .Today)
-            v.button_box("next", "Next", .Hug, .Hug, standard, .Month(1))
-        }
-        v.row("body", ui.Box { h: .Fill, gap: 22.0 }) { mut v =>
-            v.col("calendar", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-                v.row("weekdays", ui.Box { gap: 6.0 }) { mut v =>
-                    for i in 0..7u64 {
-                        let d = bloodcal.calendar.shift_day(start, i.to_i64())
-                        v.text_box("name-${i}", std.time.weekday_short(std.time.weekday(d)), .Fill, .Hug, center)
-                    }
-                }
-                for row in 0..6u64 {
-                    v.row("week-${row}", ui.Box { gap: 6.0, h: .Fill }) { mut v =>
-                        for col in 0..7u64 {
-                            let index = (row * 7 + col).to_i64()
-                            let d = bloodcal.calendar.shift_day(start, index)
-                            let style = if bloodcal.calendar.same_day(d, s.day) { selected }
-                                else if bloodcal.calendar.same_day(d, s.now) { today_style }
-                                else if d.month != s.day.month { outside } else { standard }
-                            let mark = if count_on(s.events, d) > 0 { " •" } else { "" }
-                            v.button_box("day-${index}", "${d.day.to_i64()}${mark}", .Fill, .Fill, style, .Move(delta + index))
-                        }
-                    }
-                }
-            }
-            v.col("agenda", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 12.0 }) { mut v =>
-                v.text("weekday", std.time.weekday_long(std.time.weekday(s.day)), label)
-                v.text("date", "${std.time.month_long(s.day.month)} ${s.day.day.to_i64()}", heading)
-                if count_on(s.events, s.day) == 0 {
-                    v.text("empty", "No events scheduled", body)
-                }
-                v.scroll("events", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
-                    for i in 0..s.events.len() {
-                        let event = s.events[i]
-                        if bloodcal.calendar.same_day(event.date, s.day) {
-                            v.text("time-${i}", event.time, label)
-                            v.text_box("title-${i}", event.title, .Fill, .Hug, body)
-                        }
-                    }
-                }
-            }
-        }
-        v.text("shortcuts", "Arrow keys   Move     /     PgUp   PgDn   Change month     /     Home   Today", body)
-    }
 }
 
 pub fn main() -> u8 {
@@ -104,18 +395,18 @@ pub fn main() -> u8 {
             .Window(items) => move items
         }
         let d = bloodcal.calendar.today()
-        let state = State { day: d, now: d, theme: palette(), events: move events }
+        let prefs = read_prefs()
+        let state = State { view: prefs.default_view, prefs: prefs.clone(), day: d, now: d, theme: palette(), local: move events, editor: new_editor(d) }
+        if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
+        refresh(mut state)
         provide { ui.WindowHost } {
-            ui.run("BloodCal", 940.0, 610.0, move state, draw, on)
+            let win = ui.Window.open(940.0, 690.0, "BloodCal", .Dark, .Standard {})
+            if !win.is_open() { return 2u8 }
+            defer win.close()
+            let scene = ui.Scene.new<Msg>(940.0, 690.0)
+            ui.dispatch_with(mut scene, mut state, Msg.Tick, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            win.run_with(mut scene, mut state, 16, draw, { mut st, move msg, move cmd => on(mut st, move msg, move cmd) })
+            0u8
         }
     }
-}
-
-test "event markers match full dates" {
-    let d = std.time.parse_date("2026-12-22")?
-    let rows = Vec.new<Event>()
-    rows.push(Event { date: d, title: "Morning", time: "09:00" })
-    rows.push(Event { date: d, title: "Afternoon", time: "14:00" })
-    assert count_on(rows, d) == 2
-    assert count_on(rows, bloodcal.calendar.shift_month(d, 1)) == 0
 }

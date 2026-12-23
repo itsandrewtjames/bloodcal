@@ -1,0 +1,105 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct Preferences {
+    week_days: u64 = 7
+    rolling: bool = false
+    reminders: bool = true
+    combine: bool = false
+    default_view: u64 = 3
+    hide_done: bool = false
+    quiet: str = ""
+}
+
+fn read_prefs() -> Preferences needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return Preferences {} }
+    let result = try {
+        let text = std.sys.Fs.read_text(std.path.join(dir, "preferences.json"))?
+        std.json.decode<Preferences>(text)?
+    } catch { _ => return Preferences {} }
+    if result.default_view < 1 || result.default_view > 5 { result.default_view = 3 }
+    if result.week_days != 3 && result.week_days != 5 && result.week_days != 7 { result.week_days = 7 }
+    result
+}
+
+fn write_prefs(prefs: Preferences) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return false }
+    if !ensure_data_dir(dir) { return false }
+    try {
+        std.sys.Fs.write_atomic(std.path.join(dir, "preferences.json"), std.bytes.of_str(std.json.encode(prefs)))?
+        true
+    } catch { _ => false }
+}
+
+fn show_rows(rows: Vec<Event>, prefs: Preferences, panel: str) -> Vec<Event> {
+    let seen = Set.new<str>()
+    let out = Vec.new<Event>()
+    for e in rows {
+        if panel != "tasks" && prefs.hide_done && e.task && e.done { continue }
+        if !e.repeat.is_empty() && panel == "search" && !e.task {
+            let key = if e.remote { "remote-${e.id.split(":")[1]}" } else if e.read_only { e.id.clone() } else { "local-${e.source}" }
+            if seen.contains(key) { continue }
+            seen.insert(key)
+        }
+        if prefs.combine && !e.task && panel.is_empty() {
+            let key = "${day_no(e.date)}/${e.time}/${e.end_time}/${e.title}"
+            if seen.contains(key) { continue }
+            seen.insert(key)
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+fn draw_preferences(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, active: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Preferences", heading)
+    v.text("startup", "Open BloodCal in", body)
+    let names = ["Day", "Week", "Month", "Year", "Big year"]
+    v.row("startup-view", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..5u64 {
+            v.button_box("view-${i}", names[i], .Hug, .Hug, if s.prefs.default_view == i+1 { active } else { button }, .Setting(i+1))
+        }
+    }
+    v.text("week", "Week length", body)
+    v.row("days", ui.Box { gap: 6.0 }) { mut v =>
+        for n in [3u64, 5u64, 7u64] {
+            v.button_box("days-${n}", "${n} days", .Hug, .Hug, if s.prefs.week_days == n { active } else { button }, .Setting(10+n))
+        }
+    }
+    if s.prefs.week_days == 7 {
+        v.button_box("rolling", if s.prefs.rolling { "Start on selected date" } else { "Start on Monday" }, .Hug, .Hug, button, .Setting(20))
+    }
+    v.button_box("hide", if s.prefs.hide_done { "Show completed tasks on grid" } else { "Hide completed tasks on grid" }, .Hug, .Hug, button, .Setting(21))
+    v.button_box("combine", if s.prefs.combine { "Show duplicate meetings separately" } else { "Combine matching meetings" }, .Hug, .Hug, button, .Setting(22))
+    v.button_box("reminders", if s.prefs.reminders { "Desktop reminders on" } else { "Desktop reminders off" }, .Hug, .Hug, if s.prefs.reminders { active } else { button }, .Setting(23))
+    v.text_box("quiet-hint", "Skip local reminders for titles containing this phrase", .Fill, .Hug, body)
+    v.text_field("quiet", "Optional phrase", s.query, ui.FieldSpec { style: button }, { move c => Msg.Query(move c) })
+    v.button_box("close", "Done", .Hug, .Hug, active, .Cancel)
+}
+
+fn draw_palette(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId) {
+    v.text("commands-title", "Commands", heading)
+    v.text_field("command", "Find a command", s.query, ui.FieldSpec { style: button }, { move c => Msg.Query(move c) })
+    v.scroll("command-list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        let options = ["New event","Quick create","New task","Search","Tasks","Upcoming events","Today","Day","Week","Month","Year","Big year","Preferences","Keyboard shortcuts"]
+        let first = true
+        for i in 0..options.len() {
+            let name = options[i]
+            if std.text.lower(name).contains(std.text.lower(s.query.value.trim())) {
+                if first { v.key(.Enter, ui.Mods {}, .Command(i)); first = false }
+                v.button_box("cmd-${i}", name, .Fill, .Hug, button, .Command(i))
+            }
+        }
+    }
+    v.button_box("back", "Close", .Hug, .Hug, button, .Cancel)
+}
+
+test "display options keep completed tasks accessible" {
+    let d = std.time.parse_date("2026-12-22")?
+    let event = Event { date: d, title: "Sync", time: "10:00" }
+    let done = Event { date: d, title: "Report", time: "11:00", task: true, done: true }
+    let rows: Vec<Event> = [event.clone(),event.clone(),done]
+    let prefs = Preferences { combine: true, hide_done: true }
+    assert show_rows(rows, prefs, "").len() == 1
+    assert show_rows(rows, prefs, "tasks").len() == 3
+}

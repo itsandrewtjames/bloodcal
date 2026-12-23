@@ -1,0 +1,151 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct ReminderReceipt { key: str, minute: i64 }
+
+@derive(std.Json)
+struct ReminderLog { receipts: Vec<ReminderReceipt> }
+
+@derive(std.Json)
+struct ReminderKey { id: str, date: str, time: str, title: str, lead: str }
+
+fn reminder_now() -> i64 needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: std.time.wall_ns() }
+    let dt = try { std.time.local(stamp)? } catch { _ => std.time.utc(stamp) }
+    std.time.days_from_civil(dt.date) * 1440 + dt.time.hour.to_i64() * 60 + dt.time.minute.to_i64()
+}
+
+fn reminder_due(e: Event, now: i64) -> Option<i64> {
+    if e.id.starts_with("omacal:") || (e.task && e.done) || e.reminder.is_empty() { return .None }
+    for i in 0..e.reminder.len() {
+        let c = e.reminder.byte(i)
+        if c < 48 || c > 57 { return .None }
+    }
+    let lead = try { std.num.parse_u64(e.reminder)? } catch { _ => return .None }
+    if lead > 10080 { return .None }
+    let start = if e.all_day { 0i64 } else {
+        if !valid_time(e.time) { return .None }
+        let hour = (e.time.byte(0) - 48).to_i64() * 10 + (e.time.byte(1) - 48).to_i64()
+        let minute = (e.time.byte(3) - 48).to_i64() * 10 + (e.time.byte(4) - 48).to_i64()
+        hour * 60 + minute
+    }
+    let due = std.time.days_from_civil(e.date) * 1440 + start - lead.to_i64()
+    if due == now { .Some(due) } else { .None }
+}
+
+fn reminder_key(e: Event) -> str {
+    std.json.encode(ReminderKey {
+        id: e.id.clone(), date: std.time.format_date(e.date), time: e.time.clone(),
+        title: if e.id.is_empty() { e.title.clone() } else { "" }, lead: e.reminder.clone()
+    })
+}
+
+fn reminder_notify(e: Event) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, e.title)
+    std.sys.arg(mut cmd, "${std.time.format_date(e.date)} ${if e.all_day { "All day" } else { e.time }}")
+    std.sys.timeout(mut cmd, 2000000000u64)
+    try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+}
+
+fn reminder_load(path: str) -> Option<ReminderLog> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Some(ReminderLog { receipts: [] }) }
+        let raw = std.sys.Fs.read_text(path)?
+        .Some(std.json.decode<ReminderLog>(raw)?)
+    } catch { _ => .None }
+}
+
+fn reminder_save(path: str, log: ReminderLog) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(std.json.encode(log))
+    try { std.sys.Fs.write_atomic(path, bytes)?; true } catch { _ => false }
+}
+
+fn reminder_seen(log: ReminderLog, key: str) -> bool {
+    for receipt in log.receipts {
+        if receipt.key == key { return true }
+    }
+    false
+}
+
+fn reminder_dispatch(dir: str, events: Vec<Event>, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lockpath = std.path.join(dir, "reminders.lock")
+    let path = std.path.join(dir, "reminders.json")
+    let fd = try { std.sys.Fs.open(lockpath, .ReadWriteCreateNoFollow)? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return }
+    let .Some(log) = reminder_load(path) else {
+        std.sys.Stdio.eprintln("Could not read reminder history.")
+        return
+    }
+    let recent = Vec.new<ReminderReceipt>()
+    for receipt in log.receipts {
+        if receipt.minute >= now - 20160 { recent.push(receipt.clone()) }
+    }
+    log.receipts = recent
+    for e in events {
+        let .Some(due) = reminder_due(e, now) else { continue }
+        let key = reminder_key(e)
+        if reminder_seen(log, key) { continue }
+        log.receipts.push(ReminderReceipt { key: key.clone(), minute: due })
+        if !reminder_save(path, log) {
+            std.sys.Stdio.eprintln("Could not save reminder history.")
+            return
+        }
+        if !reminder_notify(e) {
+            let kept = Vec.new<ReminderReceipt>()
+            for receipt in log.receipts {
+                if receipt.key != key { kept.push(receipt.clone()) }
+            }
+            log.receipts = kept
+            if !reminder_save(path, log) { std.sys.Stdio.eprintln("Could not update reminder history.") }
+        }
+    }
+}
+
+fn check_reminders(events: Vec<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let now = reminder_now()
+    let due = false
+    for e in events {
+        if reminder_due(e, now).is_some() { due = true; break }
+    }
+    if !due { return }
+    let .Some(dir) = data_dir() else { return }
+    if !ensure_data_dir(dir) { return }
+    reminder_dispatch(dir, events, now)
+}
+
+test "reminder due uses local event time and lead minutes" {
+    let d = std.time.parse_date("2026-12-22")?
+    let base = std.time.days_from_civil(d) * 1440
+    let e = Event { date: d, title: "Planning", time: "09:00", reminder: "15", id: "local:1" }
+    assert reminder_due(e, base + 525).is_some()
+    assert reminder_due(e, base + 524).is_none()
+    assert reminder_due(e, base + 526).is_none()
+    e.id = "omacal:123"
+    assert reminder_due(e, base + 525).is_none()
+    e.id = "local:1"
+    e.task = true
+    e.done = true
+    assert reminder_due(e, base + 525).is_none()
+    e.done = false
+    e.all_day = true
+    assert reminder_due(e, base - 15).is_some()
+    e.reminder = "10081"
+    assert reminder_due(e, base - 10081).is_none()
+}
+
+test "reminder keys distinguish occurrences and leads" {
+    let d = std.time.parse_date("2026-12-22")?
+    let e = Event { date: d, title: "Planning", time: "09:00", reminder: "15", id: "local:1" }
+    let key = reminder_key(e)
+    let log = ReminderLog { receipts: [ReminderReceipt { key: key.clone(), minute: 0 }] }
+    assert reminder_seen(log, key)
+    e.date = std.time.add_days(d, 1)
+    assert !reminder_seen(log, reminder_key(e))
+    e.date = d
+    e.reminder = "30"
+    assert !reminder_seen(log, reminder_key(e))
+}

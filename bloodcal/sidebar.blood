@@ -1,0 +1,93 @@
+namespace bloodcal
+
+fn list_matches(e: Event, query: str) -> bool {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() { return true }
+    if q.starts_with("location:") { return std.text.lower(e.location).contains(q[9..q.len()].trim()) }
+    for value in [e.title.clone(), e.location.clone(), e.calendar.clone(), e.notes.clone(), std.time.format_date(e.date), e.time.clone()] {
+        if std.text.contains(std.text.ascii_lower_str(value), q) { return true }
+    }
+    false
+}
+
+fn list_includes(e: Event, panel: str, query: str) -> bool {
+    if panel == "tasks" && !e.task { return false }
+    if panel == "search" { return list_matches(e, query) }
+    true
+}
+
+fn list_details(e: Event) -> str {
+    let time = if e.all_day { "All day" }
+        else if e.end_time.is_empty() { e.time } else { "${e.time}–${e.end_time}" }
+    let place = if e.location.is_empty() { "" } else { "  ·  ${e.location}" }
+    let calendar = if e.calendar.is_empty() { "" } else { "  ·  ${e.calendar}" }
+    "${time}${place}${calendar}"
+}
+
+fn draw_list(s: State, mut v: ui.View<Msg>) {
+    let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
+    let section = v.style(ui.Style { bg: .Some(s.theme.bg), color: .Some(s.theme.accent), font: ui.Font { size_pt: 15.0 } })
+    let body = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), font: ui.Font { size_pt: 15.0 }, text_align: .Some(.Left), clip_children: true })
+    let muted = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 12.0 }, clip_children: true })
+    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 5.0 })
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), radius: 5.0 })
+    let field = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), border: .Some(s.theme.border), border_w: 1.0, radius: 5.0 })
+    let card = v.style(ui.Style { bg: .Some(s.theme.surface), border: .Some(s.theme.border), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(7.0), clip_children: true })
+    v.col("list-panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("list-header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            let name = if s.panel == "tasks" { "Tasks · ${s.day.year}" } else if s.panel == "search" { "Search ${s.day.year}" } else { "Next 90 days" }
+            v.text_box("title", name, .Fill, .Hug, title)
+            if s.panel == "tasks" { v.button_box("new-task", "New task", .Hug, .Hug, active, .NewTask) }
+            v.button_box("close", "Calendar", .Hug, .Hug, button, .Cancel)
+        }
+        if s.panel == "search" {
+            v.text_field("query", "Search events", s.query, ui.FieldSpec { style: field }, { move c => Msg.Query(move c) })
+        }
+        let matches = 0u64
+        for e in s.events {
+            if list_includes(e, s.panel, s.query.value) { matches += 1 }
+        }
+        v.text("count", if matches == 1 { "1 result" } else { "${matches} results" }, muted)
+        v.scroll("list-results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if matches == 0 {
+                let empty = if s.panel == "tasks" { "No tasks scheduled" }
+                    else if s.panel == "search" { "No matching events" } else { "No events scheduled" }
+                v.text("empty", empty, body)
+            }
+            let previous = s.day
+            let has_previous = false
+            for i in 0..s.events.len() {
+                let e = s.events[i]
+                if list_includes(e, s.panel, s.query.value) {
+                    if !has_previous || !bloodcal.calendar.same_day(previous, e.date) {
+                        if e.remote && e.task && day_no(e.date) == 0 { v.text("undated", "No due date", section) }
+                        else { v.button_box("date-${i}", "${std.time.weekday_long(std.time.weekday(e.date))}, ${std.time.month_long(e.date.month)} ${e.date.day.to_i64()}, ${e.date.year}", .Fill, .Hug, section, .Pick(e.date)) }
+                        previous = e.date
+                        has_previous = true
+                    }
+                    v.row("item-${i}", ui.Box { w: .Fill, gap: 6.0, align: .Center, style: card }) { mut v =>
+                        if e.task && !e.read_only {
+                            v.button_box("toggle", if e.done { "Done" } else { "Open" }, .Fixed { pt: 52.0 }, .Hug, if e.done { active } else { button }, .Toggle(i))
+                        }
+                        v.col("content", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            v.button_box("title", e.title, .Fill, .Hug, body, .Edit(i))
+                            v.text_box("details", list_details(e), .Fill, .Hug, muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "list search matches title location and calendar without case sensitivity" {
+    let d = std.time.parse_date("2024-02-29")?
+    let e = Event { date: d, title: "Planning", time: "09:00", location: "North Room", calendar: "Work", task: true }
+    assert list_matches(e, " PLAN ")
+    assert list_matches(e, "north")
+    assert list_matches(e, "WORK")
+    assert list_matches(e, "2024-02-29")
+    assert !list_matches(e, "dentist")
+    assert list_includes(e, "tasks", "")
+    assert !list_includes(Event { date: d, title: "Meeting", time: "10:00" }, "tasks", "")
+}

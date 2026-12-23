@@ -1,0 +1,130 @@
+namespace bloodcal
+
+fn shortcuts(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Left, plain, .Move(-1))
+    v.key(.Right, plain, .Move(1))
+    v.key(.Up, plain, .Move(-7))
+    v.key(.Down, plain, .Move(7))
+    v.key(.PageUp, plain, .Period(-1))
+    v.key(.PageDown, plain, .Period(1))
+    v.key(.Home, plain, .Today)
+    v.key(.Enter, plain, .Open)
+    v.key(.Backspace, plain, .RemoveSelected)
+    v.key(.Char { ch: 104 }, plain, .Period(-1))
+    v.key(.Char { ch: 108 }, plain, .Period(1))
+    v.key(.Char { ch: 98 }, plain, .Move(-1))
+    v.key(.Char { ch: 119 }, plain, .Move(1))
+    v.key(.Char { ch: 106 }, plain, .Step(1))
+    v.key(.Char { ch: 107 }, plain, .Step(-1))
+    v.key(.Char { ch: 116 }, plain, .Today)
+    v.key(.Char { ch: 111 }, plain, .Open)
+    v.key(.Char { ch: 110 }, plain, .New)
+    v.key(.Char { ch: 113 }, plain, .Quick)
+    v.key(.Char { ch: 47 }, plain, .Panel("search"))
+    v.key(.Char { ch: 102 }, plain, .Panel("list"))
+    v.key(.Char { ch: 120 }, plain, .Panel("tasks"))
+    v.key(.Char { ch: 63 }, ui.Mods { shift: true }, .Panel("help"))
+    v.key(.F { n: 1 }, plain, .Panel("help"))
+    v.key(.F { n: 11 }, plain, .Full)
+    v.key(.Char { ch: 107 }, ui.Mods { cmd: true }, .Panel("commands"))
+    v.key(.Char { ch: 44 }, plain, .Panel("prefs"))
+    v.key(.Char { ch: 103 }, plain, .Link)
+    v.key(.F { n: 5 }, plain, .Refresh)
+    for i in 1..6u64 { v.key(.Char { ch: 48 + i.to_u32() }, plain, .View(i)) }
+}
+
+fn heading_text(s: State) -> str {
+    if s.view >= 4 { return "${s.day.year}" }
+    if s.view == 1 { return "${std.time.weekday_short(std.time.weekday(s.day))}, ${std.time.month_short(s.day.month)} ${s.day.day.to_i64()}" }
+    "${std.time.month_long(s.day.month)} ${s.day.year}"
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    if !s.panel.is_empty() { v.key(.Escape, ui.Mods {}, .Cancel) }
+    if s.panel == "edit" {
+        v.key(.Enter, ui.Mods { cmd: true }, .Save)
+        draw_editor(s, mut v)
+        return
+    }
+    let root = v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.all(18.0) })
+    let heading = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 23.0 } })
+    let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
+    let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 14.0 }, clip_children: true })
+    let btn = ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 6.0, font: ui.Font { size_pt: 14.0 }, pad: ui.Insets.all(7.0) }
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), ..btn.clone() })
+    let button = v.style(btn)
+    v.col("root", ui.Box { h: .Fill, style: root, gap: 12.0 }) { mut v =>
+        if !s.notice.is_empty() { v.text_box("notice", s.notice, .Fill, .Hug, label) }
+        if s.panel == "delete" || s.panel == "scope" {
+            let deleting = s.panel == "delete"
+            v.text("prompt", if deleting { "Delete this item?" } else { "Edit repeating item" }, heading)
+            if deleting {
+                v.text_box("name", s.editor.original.title, .Fill, .Hug, body)
+                if !s.editor.original.remote && !s.editor.original.repeat.is_empty() { v.text("all", "This deletes every occurrence in the series.", label) }
+                if s.editor.original.remote { v.text_box("remote", if s.editor.original.repeat.is_empty() { "This also deletes the event from your connected calendar." } else { "Only this occurrence will be deleted from your connected calendar." }, .Fill, .Hug, label) }
+                v.button_box("confirm", "Delete", .Hug, .Hug, active, .Confirm)
+            } else {
+                v.button_box("single", "This occurrence", .Hug, .Hug, active, .Scope(true))
+                v.button_box("series", "Entire series", .Hug, .Hug, button, .Scope(false))
+            }
+            v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
+        } else if s.panel == "commands" {
+            draw_palette(s, mut v, heading, button)
+        } else if s.panel == "prefs" {
+            draw_preferences(s, mut v, heading, button, active, body)
+        } else if s.panel == "quick" {
+            v.key(.Enter, ui.Mods {}, .Preview)
+            v.text("heading", "Quick create", heading)
+            v.text("example", "Try Team lunch tomorrow at 12pm", body)
+            v.text_field("quick-entry", "Event or task", s.query, ui.FieldSpec { style: button }, { move change => Msg.Query(move change) })
+            v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_box("preview", "Review", .Hug, .Hug, active, .Preview)
+                v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
+            }
+        } else if s.panel == "details" || s.panel == "rsvp" {
+            draw_details(s, mut v)
+        } else if s.panel == "help" {
+            v.text("heading", "BloodCal shortcuts", heading)
+            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search the selected year", "G     Link or disconnect OmaCal", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
+                v.text(line, line, body)
+            }
+            v.button_box("close", "Back to calendar", .Hug, .Hug, active, .Cancel)
+        } else if !s.panel.is_empty() {
+            draw_list(s, mut v)
+        } else {
+            shortcuts(mut v)
+            v.row("toolbar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("month", heading_text(s), .Fill, .Hug, heading)
+                v.button_box("prev", "Prev", .Hug, .Hug, button, .Period(-1))
+                v.button_box("today", "Today", .Hug, .Hug, button, .Today)
+                v.button_box("next", "Next", .Hug, .Hug, button, .Period(1))
+                if s.linked { v.button_box("weather", "Weather", .Hug, .Hug, button, .Weather) }
+                v.button_box("quick", "Quick", .Hug, .Hug, button, .Quick)
+                v.button_box("new", "+ Event", .Hug, .Hug, active, .New)
+            }
+            v.row("navigation", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                let names = ["Day", "Week", "Month", "Year", "Big year"]
+                for i in 0..5u64 {
+                    v.button_box("view-${i}", names[i], .Hug, .Hug, if s.view == i+1 { active } else { button }, .View(i+1))
+                }
+                v.spacer("gap", .Fill, .Hug)
+                v.button_box("list", "List", .Hug, .Hug, button, .Panel("list"))
+                v.button_box("tasks", "Tasks", .Hug, .Hug, button, .Panel("tasks"))
+                v.button_box("search", "Search", .Hug, .Hug, button, .Panel("search"))
+                v.button_box("settings", "Settings", .Hug, .Hug, button, .Panel("prefs"))
+                v.button_box("help", "?", .Hug, .Hug, button, .Panel("help"))
+            }
+            draw_calendar(s, mut v)
+            v.row("status", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("date", std.time.format_date(s.day), label)
+                if s.selected < s.events.len() {
+                    let e = s.events[s.selected]
+                    v.button_box("open", view_event_label(e), .Fill, .Hug, button, .Open)
+                } else { v.text_box("empty", "No events", .Fill, .Hug, body) }
+                v.button_box("refresh", "Refresh", .Hug, .Hug, button, .Refresh)
+                v.button_box("link", if s.linked { "Disconnect OmaCal" } else { "Link OmaCal" }, .Hug, .Hug, if s.linked { active } else { button }, .Link)
+            }
+        }
+    }
+}

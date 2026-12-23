@@ -1,0 +1,126 @@
+namespace bloodcal
+
+@derive(std.Json)
+struct DisplayDetail {
+    description: Option<str>, guests: Vec<BridgeGuest>, organizer: bool,
+    recurring: bool, conference: Option<str>
+}
+
+@derive(std.Json)
+struct DisplayDetails { ok: bool, data: DisplayDetail }
+
+fn safe_meeting_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 { return false }
+    let authority = true
+    let host_chars = 0u64
+    for i in 8..url.len() {
+        let c = url.byte(i)
+        if c < 33 || c > 126 || c == 92 { return false }
+        if authority {
+            if c == 47 || c == 63 || c == 35 {
+                if host_chars == 0 { return false }
+                authority = false
+            } else {
+                if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
+                     (c >= 97 && c <= 122) || c == 45 || c == 46) { return false }
+                host_chars += 1
+            }
+        }
+    }
+    host_chars > 0
+}
+
+fn display_detail_event(event: Event, detail: DisplayDetail) -> Event {
+    let result = event.clone()
+    let lines = Vec.new<str>()
+    if detail.description is .Some(desc) { if !desc.is_empty() { lines.push(desc.clone()) } }
+    let self_count: u64 = 0
+    for guest in detail.guests {
+        if guest.isSelf { self_count += 1 }
+        let name = guest.name ?? guest.email
+        let self_label = if guest.isSelf { " (you)" } else { "" }
+        lines.push("${name} <${guest.email}>${self_label} · ${guest.response}")
+    }
+    result.notes = std.text.join(lines, "\n")
+    result.can_edit = detail.organizer && detail.guests.is_empty() && !event.all_day
+    result.can_reply = !detail.organizer && !detail.recurring && self_count == 1
+    result.meeting = ""
+    if detail.conference is .Some(url) { if safe_meeting_url(url) { result.meeting = url.clone() } }
+    result
+}
+
+pub fn load_details(event: Event) -> Event needs { std.sys.Process } {
+    let result = event.clone()
+    result.can_edit = false
+    result.can_reply = false
+    result.meeting = ""
+    if !event.remote { return result }
+    if event.task {
+        let .Some(id) = linked_task_id(event.id) else { return result }
+        let .Some(rows) = linked_task_rows() else { return result }
+        for row in rows { if "${row.id}" == id { result.can_edit = row.canWrite; break } }
+        return result
+    }
+    if !bridge_occurrence_exists(event.id) { return result }
+    let .Some(parts) = bridge_identity(event.id) else { return result }
+    let raw = bridge_command(["events", "show", parts[1].clone()]) ?? ""
+    let detail = try { std.json.decode<DisplayDetails>(raw)? } catch { _ => return result }
+    if !detail.ok { return result }
+    display_detail_event(result, detail.data)
+}
+
+fn draw_details(s: State, mut v: ui.View<Msg>) {
+    let e = s.editor.original
+    let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })
+    let label = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 14.0 } })
+    let body = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 16.0 } })
+    let button = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.text), hover_bg: .Some(s.theme.border), radius: 6.0 })
+    let active = v.style(ui.Style { bg: .Some(s.theme.accent), color: .Some(s.theme.bg), radius: 6.0 })
+    v.col("details-root", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { bg: .Some(s.theme.bg) }) }) { mut v =>
+        if s.panel == "rsvp" {
+            v.text("reply-heading", "Confirm response", title)
+            v.text("reply-question", "Send ${s.response} for ${e.title}?", body)
+            v.text("reply-warning", "OmaCal will submit your response to the organizer.", label)
+            v.row("reply-actions", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_box("send", "Send response", .Hug, .Hug, active, .SendReply)
+                v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
+            }
+        } else {
+            v.text("details-title", e.title, title)
+            v.scroll("details-scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.text("when-label", if e.task { "Due" } else { "When" }, label)
+                let time = if e.all_day { "All day" } else if e.end_time.is_empty() { e.time } else { "${e.time}–${e.end_time}" }
+                v.text("when", if e.task && day_no(e.date) == 0 { "No due date" } else { "${std.time.format_date(e.date)}  ${time}" }, body)
+                if !e.calendar.is_empty() { v.text("calendar-label", if e.task { "List" } else { "Calendar" }, label); v.text("calendar", e.calendar, body) }
+                if !e.location.is_empty() { v.text("location-label", "Location", label); v.text("location", e.location, body) }
+                if !e.notes.is_empty() { v.text("notes-label", "Notes and guests", label); v.text_box("notes", e.notes, .Fill, .Hug, body) }
+                if safe_meeting_url(e.meeting) {
+                    v.button_box("join", "Join meeting", .Hug, .Hug, active, .Join(e.meeting.clone()))
+                }
+                if e.can_reply {
+                    v.text("rsvp-label", "Your response", label)
+                    v.row("rsvp-options", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_box("yes", "Yes", .Hug, .Hug, button, .Reply("yes"))
+                        v.button_box("maybe", "Maybe", .Hug, .Hug, button, .Reply("maybe"))
+                        v.button_box("no", "No", .Hug, .Hug, button, .Reply("no"))
+                    }
+                }
+            }
+            v.row("details-actions", ui.Box { gap: 8.0 }) { mut v =>
+                if e.can_edit && !e.task { v.button_box("edit", "Edit", .Hug, .Hug, active, .EditLinked) }
+                if e.task && e.remote && e.can_edit {
+                    v.button_box("toggle", if e.done { "Reopen task" } else { "Complete task" }, .Hug, .Hug, active, .Toggle(s.selected))
+                }
+                v.button_box("close", "Close", .Hug, .Hug, button, .Cancel)
+            }
+        }
+    }
+}
+
+test "meeting links require a plain HTTPS host" {
+    assert safe_meeting_url("https://meet.example.test/abc")
+    assert !safe_meeting_url("http://meet.example.test/abc")
+    assert !safe_meeting_url("https://user@meet.example.test/abc")
+    assert !safe_meeting_url("https:///abc")
+    assert !safe_meeting_url("https://meet.example.test/\\nabc")
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=BloodCal
+Comment=Manage local calendars and view connected OmaCal events
+Exec=bloodcal
+Icon=office-calendar
+Terminal=false
+Categories=Office;Calendar;
+Keywords=Agenda;Events;Tasks;

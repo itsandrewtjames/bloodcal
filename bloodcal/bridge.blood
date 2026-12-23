@@ -1,0 +1,247 @@
+namespace bloodcal
+
+// OmaCal's CLI expands recurring occurrences and reads its synced database.
+// Calling linked_events explicitly opts into the integration.
+@derive(std.Json)
+pub struct BridgeCalendar {
+    id: i64, summary: str, color_hex: Option<str>,
+    selected: bool, sync_enabled: bool, account_email: str
+}
+
+@derive(std.Json)
+struct BridgeCalendars { ok: bool, data: Vec<BridgeCalendar> }
+
+@derive(std.Json)
+struct BridgeRow {
+    eventId: i64, title: str, startMs: i64, endMs: i64,
+    start: str, end: str, allDay: bool, location: Option<str>,
+    calendar: str, calendarId: i64, recurring: bool
+}
+
+@derive(std.Json)
+struct BridgeRows { ok: bool, data: Vec<BridgeRow> }
+
+@derive(std.Json)
+struct BridgeGuest {
+    email: str, name: Option<str>, response: str, optional: bool, isSelf: bool
+}
+
+@derive(std.Json)
+struct BridgeDetail { description: Option<str>, guests: Vec<BridgeGuest>, organizer: bool, recurring: bool }
+
+@derive(std.Json)
+struct BridgeDetails { ok: bool, data: BridgeDetail }
+
+fn bridge_command(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("omacal")
+    for arg in args { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.arg(mut cmd, "--json")
+    std.sys.timeout(mut cmd, 15000000000)
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return .None }
+    if out.timed_out { return .None }
+    .Some(out.stdout)
+}
+
+fn bridge_slice(s: str, first: u64, last: u64) -> Option<str> {
+    let bytes = std.bytes.of_str(s)
+    if last > bytes.len() || first > last { return .None }
+    let part = try { std.bytes.to_str(bytes[first..last])? } catch { _ => return .None }
+    .Some(part)
+}
+
+fn bridge_event(row: BridgeRow, calendars: Vec<BridgeCalendar>) -> Option<Event> {
+    let .Some(day) = bridge_slice(row.start, 0, 10) else { return .None }
+    let date = try { std.time.parse_date(day)? } catch { _ => return .None }
+    let start = bridge_slice(row.start, 11, 16) ?? ""
+    let end = bridge_slice(row.end, 11, 16) ?? ""
+    let color = ""
+    for cal in calendars {
+        if cal.id == row.calendarId { color = (cal.color_hex ?? "").clone(); break }
+    }
+    .Some(Event {
+        date: date, title: row.title.clone(), time: if row.allDay { "" } else { start },
+        end_time: if row.allDay { "" } else { end }, all_day: row.allDay,
+        calendar: row.calendar.clone(), color: color,
+        id: "omacal:${row.eventId}:${row.startMs}",
+        location: (row.location ?? "").clone(), repeat: if row.recurring { "repeating" } else { "" }
+    })
+}
+
+fn bridge_parse_events(raw: str, calendars: Vec<BridgeCalendar>) -> Option<Vec<Event>> {
+    let data = try { std.json.decode<BridgeRows>(raw)? } catch { _ => return .None }
+    if !data.ok { return .None }
+    let events = Vec.new<Event>()
+    for row in data.data {
+        let .Some(event) = bridge_event(row, calendars) else { return .None }
+        events.push(event)
+    }
+    .Some(events)
+}
+
+pub fn linked_calendars() -> Option<Vec<BridgeCalendar>> needs { std.sys.Process } {
+    let raw = bridge_command(["calendars"]) ?? ""
+    let cals = try { std.json.decode<BridgeCalendars>(raw)? } catch { _ => return .None }
+    if !cals.ok { return .None }
+    .Some(cals.data)
+}
+
+pub fn linked_events(from: std.time.Date, through: std.time.Date) -> Option<Vec<Event>> needs { std.sys.Process } {
+    if std.time.days_from_civil(through) < std.time.days_from_civil(from) { return .None }
+    let .Some(cals) = linked_calendars() else { return .None }
+    let raw = bridge_command(["events", "list", "--from", std.time.format_date(from), "--to", std.time.format_date(through)]) ?? ""
+    let .Some(events) = bridge_parse_events(raw, cals) else { return .None }
+    .Some(events)
+}
+
+test "expanded occurrences retain calendar colors and stable occurrence IDs" {
+    let raw = r##"{"ok":true,"data":[{"id":8,"summary":"Work","color_hex":"#123456","selected":true,"sync_enabled":true,"account_email":"example@example.test"}]}"##
+    let cals = try { std.json.decode<BridgeCalendars>(raw)? } catch { _ => { assert false; return } }
+    let rows = r##"{"ok":true,"data":[{"eventId":42,"title":"Standup","startMs":1000,"endMs":2000,"start":"2026-12-22T09:00:00-06:00","end":"2026-12-22T09:30:00-06:00","allDay":false,"location":"Room A","calendar":"Work","calendarId":8,"recurring":true},{"eventId":42,"title":"Standup","startMs":3000,"endMs":4000,"start":"2026-12-23T09:00:00-06:00","end":"2026-12-23T09:30:00-06:00","allDay":false,"location":null,"calendar":"Work","calendarId":8,"recurring":true}]}"##
+    let .Some(events) = bridge_parse_events(rows, cals.data) else { assert false; return }
+    assert events.len() == 2
+    assert events[0].id == "omacal:42:1000"
+    assert events[1].id == "omacal:42:3000"
+    assert events[0].color == "#123456"
+    assert events[0].location == "Room A"
+    assert events[0].time == "09:00"
+    assert events[0].end_time == "09:30"
+    assert events[0].repeat == "repeating"
+}
+
+test "bridge rejects failed or malformed responses" {
+    assert bridge_parse_events("not json", []).is_none()
+    assert bridge_parse_events(r##"{"ok":false,"data":[]}"##, []).is_none()
+    assert bridge_parse_events(r##"{"ok":true,"data":[]}"##, []).is_some()
+}
+
+@derive(std.Json)
+struct BridgeAck { ok: bool }
+
+fn bridge_identity(id: str) -> Option<Vec<str>> {
+    let parts = std.text.split(id, ":")
+    if parts.len() != 3 { return .None }
+    if parts[0] != "omacal" { return .None }
+    let event_id = try { std.num.parse_u64(parts[1])? } catch { _ => return .None }
+    let start_ms = try { std.num.parse_u64(parts[2])? } catch { _ => return .None }
+    if event_id == 0 || start_ms == 0 { return .None }
+    .Some(parts)
+}
+
+fn bridge_occurrence(id: str) -> Option<Event> needs { std.sys.Process } {
+    let .Some(parts) = bridge_identity(id) else { return .None }
+    let ms = try { std.num.parse_i64(parts[2])? } catch { _ => return .None }
+    if ms > 9223372036854 { return .None }
+    let date = std.time.utc(std.time.Timestamp { ns: ms * 1000000 }).date
+    let from = std.time.add_days(date, -1)
+    let through = std.time.add_days(date, 1)
+    let raw = bridge_command(["events", "list", "--from", std.time.format_date(from),
+                              "--to", std.time.format_date(through)]) ?? ""
+    let .Some(events) = bridge_parse_events(raw, []) else { return .None }
+    for event in events { if event.id == id { return .Some(event.clone()) } }
+    .None
+}
+
+fn bridge_occurrence_exists(id: str) -> bool needs { std.sys.Process } {
+    bridge_occurrence(id).is_some()
+}
+
+fn linked_unchanged(before: Event) -> bool needs { std.sys.Process } {
+    let .Some(current) = bridge_occurrence(before.id) else { return false }
+    if before.title != current.title || before.time != current.time || before.end_time != current.end_time ||
+       before.location != current.location || before.calendar != current.calendar ||
+       day_no(before.date) != day_no(current.date) { return false }
+    let .Some(detail) = bridge_can_write(before.id) else { return false }
+    (detail.description ?? "") == before.notes
+}
+
+fn bridge_can_write(id: str) -> Option<BridgeDetail> needs { std.sys.Process } {
+    let .Some(parts) = bridge_identity(id) else { return .None }
+    if !bridge_occurrence_exists(id) { return .None }
+    let raw = bridge_command(["events", "show", parts[1].clone()]) ?? ""
+    let detail = try { std.json.decode<BridgeDetails>(raw)? } catch { _ => return .None }
+    if !detail.ok || !detail.data.guests.is_empty() || !detail.data.organizer { return .None }
+    .Some(detail.data)
+}
+
+fn bridge_write(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let raw = bridge_command(args) ?? ""
+    let ack = try { std.json.decode<BridgeAck>(raw)? } catch { _ => return false }
+    ack.ok
+}
+
+fn bridge_safe_value(s: str) -> bool {
+    !s.starts_with("--")
+}
+
+fn bridge_create_args(event: Event, calendar_id: str) -> Option<Vec<str>> {
+    let cid = try { std.num.parse_u64(calendar_id)? } catch { _ => return .None }
+    if cid == 0 || event.title.trim().is_empty() || !bridge_safe_value(event.title) ||
+       !bridge_safe_value(event.location) || !bridge_safe_value(event.notes) { return .None }
+    let args = Vec.new<str>()
+    for arg in ["events", "create", "--title", event.title.clone(), "--date", std.time.format_date(event.date),
+                "--calendar", calendar_id.clone(), "--notify", "none"] { args.push(arg.clone()) }
+    if event.all_day {
+        args.push("--all-day")
+    } else {
+        if !valid_time(event.time) || !valid_time(event.end_time) { return .None }
+        args.push("--start"); args.push(event.time.clone())
+        args.push("--end"); args.push(event.end_time.clone())
+    }
+    if !event.location.is_empty() { args.push("--location"); args.push(event.location.clone()) }
+    if !event.notes.is_empty() { args.push("--description"); args.push(event.notes.clone()) }
+    if !event.repeat.is_empty() {
+        if event.repeat != "daily" && event.repeat != "weekdays" && event.repeat != "weekly" &&
+           event.repeat != "monthly" && event.repeat != "yearly" { return .None }
+        args.push("--repeat"); args.push(event.repeat.clone())
+        if !event.until.is_empty() {
+            if !bridge_safe_value(event.until) { return .None }
+            args.push("--until"); args.push(event.until.clone())
+        }
+    }
+    .Some(args)
+}
+
+// Writes require an explicit caller action and a calendar ID.
+pub fn linked_create(event: Event, calendar_id: str) -> bool needs { std.sys.Process } {
+    let .Some(args) = bridge_create_args(event, calendar_id) else { return false }
+    bridge_write(args)
+}
+
+// Only guest-free events owned by the account are eligible. The CLI edits
+// the selected occurrence when the event belongs to a series.
+pub fn linked_update(event: Event) -> bool needs { std.sys.Process } {
+    let .Some(parts) = bridge_identity(event.id) else { return false }
+    let .Some(detail) = bridge_can_write(event.id) else { return false }
+    if event.all_day || event.title.trim().is_empty() || !bridge_safe_value(event.title) ||
+       !bridge_safe_value(event.location) || !bridge_safe_value(event.notes) || !valid_time(event.time) || !valid_time(event.end_time) { return false }
+    let args = Vec.new<str>()
+    for arg in ["events", "update", parts[1].clone(), "--occurrence", parts[2].clone(),
+                "--title", event.title.clone(), "--date", std.time.format_date(event.date),
+                "--start", event.time.clone(), "--end", event.end_time.clone(),
+                "--location", event.location.clone(), "--description", event.notes.clone(), "--notify", "none"] { args.push(arg.clone()) }
+    if detail.recurring { args.push("--scope"); args.push("this") }
+    bridge_write(args)
+}
+
+pub fn linked_delete(event: Event) -> bool needs { std.sys.Process } {
+    let .Some(parts) = bridge_identity(event.id) else { return false }
+    let .Some(detail) = bridge_can_write(event.id) else { return false }
+    let args = Vec.new<str>()
+    for arg in ["events", "delete", parts[1].clone(), "--occurrence", parts[2].clone()] { args.push(arg.clone()) }
+    if detail.recurring { args.push("--scope"); args.push("this") }
+    bridge_write(args)
+}
+
+test "bridge accepts only valid linked identities" {
+    assert bridge_identity("omacal:42:1000").is_some()
+    assert bridge_identity("local:42:1000").is_none()
+    assert bridge_identity("omacal:42:--scope").is_none()
+    assert bridge_identity("omacal:0:1000").is_none()
+}
+
+test "bridge reads guest details from OmaCal JSON" {
+    let raw = r##"{"ok":true,"data":{"description":"Sample note","organizer":true,"recurring":false,"guests":[{"email":"guest@example.test","name":"Guest","response":"accepted","optional":false,"isSelf":false}]}}"##
+    let detail = try { std.json.decode<BridgeDetails>(raw)? } catch { _ => { assert false; return } }
+    assert detail.data.guests.len() == 1
+    assert detail.data.guests[0].email == "guest@example.test"
+}

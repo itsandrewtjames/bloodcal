@@ -1,0 +1,83 @@
+namespace bloodcal
+
+fn day_no(d: std.time.Date) -> i64 { std.time.days_from_civil(d) }
+
+fn matches_date(e: Event, d: std.time.Date) -> bool {
+    let delta = day_no(d) - day_no(e.date)
+    if delta < 0 { return false }
+    if !e.until.is_empty() {
+        let end = try { std.time.parse_date(e.until)? } catch { _ => return false }
+        if day_no(d) > day_no(end) { return false }
+    }
+    if !e.excluded.is_empty() && e.excluded.contains(std.time.format_date(d)) { return false }
+    match e.repeat {
+        "daily" => true
+        "weekly" => delta % 7 == 0
+        "monthly" => d.day == e.date.day
+        "yearly" => d.day == e.date.day && d.month == e.date.month
+        _ => delta == 0
+    }
+}
+
+fn expand(rows: Vec<Event>, first: std.time.Date, last: std.time.Date) -> Vec<Event> {
+    let out = Vec.new<Event>()
+    for i in 0..rows.len() {
+        let e = rows[i]
+        if e.repeat.is_empty() {
+            if day_no(e.date) >= day_no(first) && day_no(e.date) <= day_no(last) {
+                out.push(Event { source: i, ..e.clone() })
+            }
+            continue
+        }
+        let d = if day_no(e.date) > day_no(first) { e.date } else { first }
+        while day_no(d) <= day_no(last) {
+            if matches_date(e, d) { out.push(Event { date: d, source: i, ..e.clone() }) }
+            d = std.time.add_days(d, 1)
+        }
+    }
+    out
+}
+
+fn order_events(mut events: Vec<Event>) {
+    events.sort_by(|a, b| {
+        if day_no(a.date) == day_no(b.date) { a.time.cmp(b.time) }
+        else { day_no(a.date).cmp(day_no(b.date)) }
+    })
+}
+
+fn apply_edit(rows: Vec<Event>, index: u64, date: std.time.Date, single: bool, replacement: Option<Event>) -> Vec<Event> {
+    let result = Vec.new<Event>()
+    for i in 0..rows.len() {
+        let e = rows[i]
+        if i != index { result.push(e.clone()); continue }
+        if single && !e.repeat.is_empty() {
+            result.push(Event { excluded: "${e.excluded} ${std.time.format_date(date)}", ..e.clone() })
+        }
+        if replacement is .Some(item) {
+            if single { result.push(Event { id: "", local_id: 0, ..item.clone() }) }
+            else { result.push(item.clone()) }
+        }
+    }
+    if index == rows.len() && replacement is .Some(item) { result.push(item.clone()) }
+    result
+}
+
+test "monthly rules skip missing dates and respect an inclusive end" {
+    let d = std.time.parse_date("2024-01-31")?
+    let e = Event { date: d, title: "Review", time: "09:00", repeat: "monthly", until: "2024-03-31" }
+    let instances = expand([e], d, std.time.parse_date("2024-06-01")?)
+    assert instances.len() == 2
+    assert std.time.format_date(instances[1].date) == "2024-03-31"
+}
+
+test "a detached occurrence replaces only one weekly meeting" {
+    let first = std.time.parse_date("2024-02-22")?
+    let e = Event { date: first, title: "Weekly", time: "09:00", repeat: "weekly" }
+    let changed = Event { date: std.time.add_days(first, 7), title: "Moved", time: "14:00" }
+    let series = apply_edit([e], 0, changed.date, true, .Some(changed.clone()))
+    let instances = expand(series, first, std.time.add_days(first, 14))
+    order_events(mut instances)
+    assert instances.len() == 3
+    assert instances[1].time == "14:00"
+    assert instances[2].title == "Weekly"
+}
