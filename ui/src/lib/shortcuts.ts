@@ -1,3 +1,4 @@
+import { appName } from './brand';
 // Every key omacal answers to, in one table.
 //
 // **The table is the binding and the documentation at once**, which is the
@@ -120,7 +121,7 @@ export const SHORTCUT_TEXT: Record<ShortcutId, string> = {
   list: 'Switch between the grid and the list',
   tasks: 'Show or hide Tasks',
   fullscreen: 'Full screen',
-  about: 'About OmaCal',
+  about: `About ${appName}`,
   help: 'This list',
 };
 

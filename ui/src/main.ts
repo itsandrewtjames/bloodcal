@@ -1,5 +1,8 @@
 import "./app.css";
 import { mount } from "svelte";
+import { appName } from "./lib/brand";
+
+document.title = appName;
 
 // Load only this window's root and styles; a popup must not boot the main
 // calendar's listeners, nor change its typography through global CSS.

@@ -455,6 +455,9 @@ async fn get_big_year_impl(
     Ok(commands::assemble_big_year_combining(&events, year, tz, week_start, combine, covered))
 }
 
+#[cfg(bloodcal)]
+pub(crate) const KEYRING_SERVICE: &str = "bloodcal";
+#[cfg(not(bloodcal))]
 pub(crate) const KEYRING_SERVICE: &str = "omacal";
 
 /// Google's Calendar API root. A constant so the one place that overrides it —
@@ -476,15 +479,33 @@ struct Config {
 /// extractable from any shipped binary regardless — Google's own position for
 /// installed apps — and keeping them out of source is what keeps rotation
 /// meaningful.
+#[cfg(bloodcal)]
+const EMBEDDED_CLIENT_ID: Option<&str> = option_env!("BLOODCAL_CLIENT_ID");
+#[cfg(bloodcal)]
+const EMBEDDED_CLIENT_SECRET: Option<&str> = option_env!("BLOODCAL_CLIENT_SECRET");
+#[cfg(not(bloodcal))]
 const EMBEDDED_CLIENT_ID: Option<&str> = option_env!("OMACAL_CLIENT_ID");
+#[cfg(not(bloodcal))]
 const EMBEDDED_CLIENT_SECRET: Option<&str> = option_env!("OMACAL_CLIENT_SECRET");
+
+pub(crate) fn client_config_path(home: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(bloodcal)]
+    let dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("bloodcal");
+    #[cfg(not(bloodcal))]
+    let dir = home.join(".config/omacal");
+    dir.join("config.toml")
+}
 
 /// Reads `~/.config/omacal/config.toml`, which holds the Google Cloud client
 /// credentials (spec §9), falling back to the embedded pair when the file is
 /// absent.
 fn load_config() -> anyhow::Result<Config> {
     let home = std::env::var("HOME")?;
-    let path = std::path::Path::new(&home).join(".config/omacal/config.toml");
+    let path = client_config_path(std::path::Path::new(&home));
     load_config_from(&path, EMBEDDED_CLIENT_ID, EMBEDDED_CLIENT_SECRET)
 }
 
@@ -1451,6 +1472,9 @@ fn system_zone_name() -> String {
 /// survived (caught in the very first field test, 2026-08-19). Clearing must
 /// undo our export and only ours; a `TZ` the user launched us under is
 /// theirs to keep.
+#[cfg(bloodcal)]
+pub(crate) const TZ_MARKER: &str = "BLOODCAL_SET_TZ";
+#[cfg(not(bloodcal))]
 pub(crate) const TZ_MARKER: &str = "OMACAL_SET_TZ";
 
 #[derive(Debug, PartialEq)]
@@ -1614,12 +1638,6 @@ pub fn run() {
         // capability is granted to the webview and the frontend cannot
         // open a chooser of its own.
         .plugin(tauri_plugin_dialog::init())
-        // The self-updater behind the banner's "Update" button. Registration
-        // is unconditional; whether the button exists at all is
-        // `update::may_self_update`'s decision — AppImage only, never demo —
-        // enforced again inside `update::install_update` for a webview that
-        // did not take no for an answer.
-        .plugin(tauri_plugin_updater::Builder::new().build())
         // Registered unconditionally; *enabling* it is what the demo guard
         // gates, in `setup` below. Registration alone adds no login item.
         .plugin(tauri_plugin_autostart::init(
@@ -1629,6 +1647,11 @@ pub fn run() {
             // for why the flag cannot instead be the instruction.
             Some(vec![tray::AUTOSTART_FLAG]),
         ));
+
+    // Standalone builds have their own release channel and no upstream updater.
+    #[cfg(not(bloodcal))]
+    #[allow(unused_mut)]
+    let mut builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
 
     // Registered so `app.notification()` resolves for `notify::MacNotifier`.
     // Registration alone posts nothing — it makes the transport available, and
@@ -1677,6 +1700,9 @@ pub fn run() {
             // a user exploring the demo can never end up with synthetic events
             // mixed into their actual calendar store.
             let demo = fixtures::demo_mode();
+            #[cfg(bloodcal)]
+            let db_name = if demo { "bloodcal-demo.db" } else { "bloodcal.db" };
+            #[cfg(not(bloodcal))]
             let db_name = if demo { "omacal-demo.db" } else { "omacal.db" };
             let url = format!("sqlite://{}", dir.join(db_name).display());
 
@@ -1989,6 +2015,8 @@ pub fn run() {
             update::open_latest_release,
             update::install_update,
             update::check_for_update,
+            #[cfg(target_os = "linux")]
+            omarchy_plugin::install_widget,
             commands::open_conference,
             commands::open_link,
             weather::get_weather,

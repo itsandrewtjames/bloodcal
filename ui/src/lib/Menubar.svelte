@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { appName } from './brand';
   import CalendarColors from './CalendarColors.svelte';
   import { formatDate, type DateFormat } from './datefmt';
   import { zoneClock } from './timefmt';
@@ -108,17 +109,17 @@
        children, and the title keeps the left while the actions keep the
        right. -->
   <header>
-    <div><strong>OmaCal</strong><p>{heading} · {clock(now)}</p></div>
+    <div><strong>{appName}</strong><p>{heading} · {clock(now)}</p></div>
     <div class="acts">
       <button class="icon" aria-label="Add event" title="Add event with natural language" onclick={() => action('quick-add')}>+</button>
-      <button class="icon" aria-label="Open preferences" title="OmaCal preferences" onclick={() => action('preferences')}>⚙</button>
+      <button class="icon" aria-label="Open preferences" title={`${appName} preferences`} onclick={() => action('preferences')}>⚙</button>
       <button class="icon" aria-label="Close agenda" onclick={() => action('close')}>×</button>
     </div>
   </header>
   <nav aria-label="Calendar popup view"><button aria-pressed={!panel?.day_view} onclick={() => changeView(false)}>Agenda</button><button aria-pressed={panel?.day_view ?? false} onclick={() => changeView(true)}>Day</button></nav>
   {#if call}<button class="join" title={call.title ?? 'Meeting'} onclick={() => action('join')}>Join · {call.title ?? '(no title)'}</button>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
-  {#if panel?.truncated}<p>Showing the first 200 events. Open OmaCal for the complete day.</p>{/if}
+  {#if panel?.truncated}<p>Showing the first 200 events. Open {appName} for the complete day.</p>{/if}
   <div class="scroll" bind:this={scrolling}>
     {#if !feed}<p class="empty">Loading calendar…</p>
     {:else if panel?.day_view}
@@ -160,7 +161,7 @@
             {#if sec.more > 0}
               <!-- The cut is the feed's `per_day`, the same one the Omarchy
                    widget cuts at; the row opens OmaCal on that day. -->
-              <button class="more" onclick={() => action(date(sec.anchor_ms))}>+{sec.more} more · open OmaCal</button>
+              <button class="more" onclick={() => action(date(sec.anchor_ms))}>+{sec.more} more · open {appName}</button>
             {/if}
           {/if}
         {/each}
@@ -168,7 +169,7 @@
     {/if}
     {#if feed?.tasks.length}<div class="all-day"><small>DUE</small>{#each feed.tasks as task}<button onclick={() => action('open')}>{task.overdue ? '⚠ ' : ''}{task.title}</button>{/each}</div>{/if}
   </div>
-  <footer><button onclick={() => action('open')}>Open OmaCal</button><button onclick={() => action('sync')}>Sync</button><button onclick={() => action('quit')}>Quit</button></footer>
+  <footer><button onclick={() => action('open')}>Open {appName}</button><button onclick={() => action('sync')}>Sync</button><button onclick={() => action('quit')}>Quit</button></footer>
 </div>
 
 <style>

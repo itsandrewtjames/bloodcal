@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Import an installed-app Google OAuth client without printing credentials."""
+import json
+from pathlib import Path
+import os
+import sys
+
+if len(sys.argv) != 2:
+    sys.exit("Usage: bloodcal google-client path/to/client.json")
+try:
+    client = json.loads(Path(sys.argv[1]).read_text())["installed"]
+    values = {key: client[key] for key in ("client_id", "client_secret")}
+    if not all(isinstance(value, str) and value.isascii() and value.isprintable()
+               and value.strip() for value in values.values()):
+        raise ValueError
+except (OSError, KeyError, TypeError, ValueError):
+    sys.exit("Expected a readable Google desktop OAuth client JSON file.")
+base = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+if not base.is_absolute():
+    base = Path.home() / ".config"
+dest = base / "bloodcal/config.toml"
+os.umask(0o077)
+dest.parent.mkdir(parents=True, exist_ok=True)
+try:
+    with dest.open("x") as output:
+        for key, value in values.items():
+            print(f"{key} = {json.dumps(value)}", file=output)
+except FileExistsError:
+    sys.exit(f"Existing configuration left unchanged at {dest}")
+print(f"Saved {dest}. Open BloodCal Full Calendar to connect Google.")

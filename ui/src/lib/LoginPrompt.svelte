@@ -1,5 +1,6 @@
 <!-- ui/src/lib/LoginPrompt.svelte -->
 <script lang="ts">
+  import { appName } from './brand';
   import { setSetting, type AppSettings, type StartOnLogin } from './settings';
 
   /** The one-time question of how OmaCal starts at login (2026-10-08).
@@ -38,8 +39,8 @@
   }
 </script>
 
-<section class="login-prompt" aria-label="Start OmaCal when you log in?">
-  <p class="q">Start OmaCal when you log in?</p>
+<section class="login-prompt" aria-label={`Start ${appName} when you log in?`}>
+  <p class="q">Start {appName} when you log in?</p>
   <p class="why">{why}</p>
   <div class="answers">
     <button class="primary" disabled={busy} onclick={() => answer('background')}>In the background</button>

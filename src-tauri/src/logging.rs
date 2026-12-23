@@ -32,7 +32,11 @@ pub(crate) fn should_rotate(size: u64) -> bool {
 /// a third time — it moves only if `tauri.conf.json` does, which would move
 /// every user's data and so never happens.
 pub(crate) fn log_path() -> Option<std::path::PathBuf> {
-    Some(crate::cli::app_data_dir()?.join("omacal.log"))
+    #[cfg(bloodcal)]
+    let name = "bloodcal.log";
+    #[cfg(not(bloodcal))]
+    let name = "omacal.log";
+    Some(crate::cli::app_data_dir()?.join(name))
 }
 
 /// Opens the log for appending, setting aside an oversized one first.
@@ -177,6 +181,6 @@ mod tests {
             return; // No HOME, as in some sandboxes: nothing to compare.
         };
         assert_eq!(log.parent(), db.parent(), "the log left the data directory");
-        assert_eq!(log.file_name().unwrap(), "omacal.log");
+        assert_eq!(log.file_name().unwrap(), if cfg!(bloodcal) { "bloodcal.log" } else { "omacal.log" });
     }
 }

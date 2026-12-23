@@ -9,7 +9,7 @@ struct LinkedTaskRow {
 @derive(std.Json)
 struct LinkedTaskRows { ok: bool, data: Vec<LinkedTaskRow> }
 
-fn linked_task_rows() -> Option<Vec<LinkedTaskRow>> needs { std.sys.Process } {
+fn linked_task_rows() -> Option<Vec<LinkedTaskRow>> needs { std.sys.Process, std.sys.Env } {
     let raw = bridge_command(["tasks", "--all"]) ?? ""
     let rows = try { std.json.decode<LinkedTaskRows>(raw)? } catch { _ => return .None }
     if !rows.ok { return .None }
@@ -33,7 +33,7 @@ fn linked_task_event(row: LinkedTaskRow) -> Option<Event> {
     })
 }
 
-pub fn linked_tasks() -> Option<Vec<Event>> needs { std.sys.Process } {
+pub fn linked_tasks() -> Option<Vec<Event>> needs { std.sys.Process, std.sys.Env } {
     let .Some(rows) = linked_task_rows() else { return .None }
     let events = Vec.new<Event>()
     for row in rows {
@@ -54,7 +54,7 @@ fn linked_task_id(id: str) -> Option<str> {
 
 // The caller sets done to the desired state. Repeating tasks can advance on
 // completion, so a changed due date must be refreshed before toggling.
-pub fn linked_complete(e: Event) -> bool needs { std.sys.Process } {
+pub fn linked_complete(e: Event) -> bool needs { std.sys.Process, std.sys.Env } {
     if !e.task { return false }
     let .Some(id) = linked_task_id(e.id) else { return false }
     let .Some(rows) = linked_task_rows() else { return false }
@@ -84,7 +84,7 @@ struct LinkedWeatherReport {
 @derive(std.Json)
 struct LinkedWeather { ok: bool, data: LinkedWeatherReport }
 
-pub fn linked_weather() -> str needs { std.sys.Process } {
+pub fn linked_weather() -> str needs { std.sys.Process, std.sys.Env } {
     let raw = bridge_command(["weather"]) ?? ""
     let report = try { std.json.decode<LinkedWeather>(raw)? } catch { _ => return "Weather unavailable" }
     if !report.ok || report.data.days.is_empty() { return "No weather forecast cached" }
@@ -98,7 +98,7 @@ pub fn linked_weather() -> str needs { std.sys.Process } {
 
 // RSVP is available only for a single non-recurring invitation with one
 // explicitly identified self attendee. The CLI applies its own write guards.
-pub fn linked_rsvp(e: Event, answer: str) -> bool needs { std.sys.Process } {
+pub fn linked_rsvp(e: Event, answer: str) -> bool needs { std.sys.Process, std.sys.Env } {
     if answer != "yes" && answer != "no" && answer != "maybe" { return false }
     let .Some(parts) = bridge_identity(e.id) else { return false }
     if !bridge_occurrence_exists(e.id) { return false }

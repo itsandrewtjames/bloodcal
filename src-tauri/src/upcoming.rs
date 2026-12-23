@@ -446,7 +446,11 @@ pub fn feed_path() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state"))
         })?;
-    Some(base.join("omacal/upcoming.json"))
+    #[cfg(bloodcal)]
+    let name = "bloodcal/upcoming.json";
+    #[cfg(not(bloodcal))]
+    let name = "omacal/upcoming.json";
+    Some(base.join(name))
 }
 
 /// Recomputes and rewrites the feed. Never fails the caller and never panics:
@@ -1081,7 +1085,7 @@ mod tests {
     fn the_feed_path_honours_xdg_state_home_shape() {
         // Pure shape check — no env mutation, which would race other tests.
         if let Some(p) = feed_path() {
-            assert!(p.ends_with("omacal/upcoming.json"));
+            assert!(p.ends_with(if cfg!(bloodcal) { "bloodcal/upcoming.json" } else { "omacal/upcoming.json" }));
             assert!(p.is_absolute());
         }
     }

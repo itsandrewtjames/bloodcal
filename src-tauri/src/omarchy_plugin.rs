@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 /// distinguishes "never installed" from "user removed it".
 const INSTALLED_KEY: &str = "omarchy_plugin_installed_version";
 
+#[cfg(bloodcal)]
+const PLUGIN_ID: &str = "bloodcal.upcoming";
+#[cfg(not(bloodcal))]
 const PLUGIN_ID: &str = "omacal.upcoming";
 
 /// The plugin, embedded file by file. `include_str!` keeps the QML's Nerd
@@ -124,20 +127,47 @@ pub fn spawn(pool: SqlitePool, demo: bool) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = run_once(&pool).await {
+        if let Err(e) = run_once(&pool, false).await {
             tracing::warn!(%e, "could not install the Omarchy bar widget");
         }
     });
 }
 
-async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {
+pub(crate) async fn installed(pool: &SqlitePool) -> bool {
+    crate::settings::read(pool, INSTALLED_KEY).await.is_some()
+}
+
+#[tauri::command]
+pub async fn install_widget(state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    if !cfg!(bloodcal) {
+        return Err("This command is available in BloodCal.".into());
+    }
+    if state.demo {
+        return Err("Demo mode cannot install a widget.".into());
+    }
+    if plugin_dir().is_none() {
+        return Err("Omarchy was not found.".into());
+    }
+    run_once(&state.pool, true).await.map_err(|e| e.to_string())
+}
+
+async fn run_once(pool: &SqlitePool, requested: bool) -> anyhow::Result<()> {
     let Some(dir) = plugin_dir() else {
         return Ok(()); // Not an Omarchy machine; nothing to do, ever.
     };
 
     let embedded_version = manifest_version(FILES[0].1)
         .ok_or_else(|| anyhow::anyhow!("embedded manifest has no version"))?;
-    let recorded = crate::settings::read(pool, INSTALLED_KEY).await;
+    let mut recorded = crate::settings::read(pool, INSTALLED_KEY).await;
+    if cfg!(bloodcal) {
+        // Installation changes the desktop only after the user requests it.
+        if !requested && recorded.is_none() {
+            return Ok(());
+        }
+        if requested && !dir.exists() {
+            recorded = None;
+        }
+    }
     let on_disk_version = std::fs::read_to_string(dir.join("manifest.json"))
         .ok()
         .and_then(|s| manifest_version(&s));
@@ -151,7 +181,11 @@ async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {
     tracing::debug!(?action, version = %embedded_version, "omarchy plugin pass");
 
     match action {
-        Action::Nothing => return Ok(()),
+        Action::Nothing => {
+            if !cfg!(bloodcal) || !requested {
+                return Ok(());
+            }
+        }
         Action::Adopt { refresh: false } => {}
         Action::Install | Action::Update | Action::Adopt { refresh: true } => {
             write_files(&dir)?;
@@ -159,6 +193,7 @@ async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {
             // be running — a tty session, a moment before autostart — and
             // that is fine; it will discover the files when it starts.
             shell(&["-q", "shell", "rescanPlugins"]);
+            #[cfg(not(bloodcal))]
             if action == Action::Install {
                 // Places the widget in the bar. Only ever here: Omarchy's
                 // enable also moves the widget, and after first install the
@@ -170,6 +205,14 @@ async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {
         }
     }
 
+    #[cfg(bloodcal)]
+    if requested {
+        let status = std::process::Command::new("omarchy-plugin-enable")
+            .args([PLUGIN_ID, "--section", "right"])
+            .status()?;
+        anyhow::ensure!(status.success(), "Omarchy could not enable the BloodCal widget");
+    }
+
     crate::settings::write(pool, INSTALLED_KEY, &embedded_version).await?;
     tracing::info!(?action, version = %embedded_version, "Omarchy bar widget installed");
     Ok(())
@@ -178,9 +221,21 @@ async fn run_once(pool: &SqlitePool) -> anyhow::Result<()> {
 fn write_files(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
     for (name, body) in FILES {
+        #[cfg(bloodcal)]
+        let body = bloodcal_widget_file(body);
         std::fs::write(dir.join(name), body)?;
     }
     Ok(())
+}
+
+#[cfg(bloodcal)]
+fn bloodcal_widget_file(body: &str) -> String {
+    body.replace("OmaCal", "BloodCal")
+        .replace("omacal", "bloodcal")
+        .replace("(bloodcal ", "(bloodcal-engine ")
+        .replace("[\"bloodcal\"", "[\"bloodcal-engine\"")
+        .replace(r#""-x", "bloodcal""#, r#""-x", "bloodcal-engine""#)
+        .replace("class:bloodcal", "class:bloodcal-engine")
 }
 
 /// Fire-and-forget call into the running shell.
@@ -191,6 +246,19 @@ fn shell(args: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(bloodcal)]
+    #[test]
+    fn widget_uses_only_bloodcal_process_and_feed() {
+        let panel = bloodcal_widget_file(include_str!("../../packaging/omarchy-plugin/Panel.qml"));
+        let manifest = bloodcal_widget_file(FILES[0].1);
+        assert!(manifest.contains("bloodcal.upcoming"));
+        assert!(panel.contains("/bloodcal/upcoming.json"));
+        assert!(panel.contains(r#"["bloodcal-engine", "--sync-now"]"#));
+        assert!(panel.contains(r#"["pgrep", "-x", "bloodcal-engine"]"#));
+        assert!(!panel.contains(r#"["omacal""#));
+        assert!(!panel.contains("(omacal "));
+    }
 
     /// The whole decision table, one row per rule in the module docs.
     #[test]

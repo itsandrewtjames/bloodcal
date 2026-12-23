@@ -1667,11 +1667,15 @@ pub(crate) async fn refresh_menu_surfaces(app: &tauri::AppHandle, state: &AppSta
     crate::tray::refresh(app);
     let _ = app.emit("menubar-changed", ());
     #[cfg(target_os = "linux")]
-    if !state.demo && std::path::Path::new("/usr/share/omarchy/shell/shell.qml").is_file() {
+    if !state.demo
+        && (!cfg!(bloodcal) || crate::omarchy_plugin::installed(&state.pool).await)
+        && std::path::Path::new("/usr/share/omarchy/shell/shell.qml").is_file()
+    {
+        let target = if cfg!(bloodcal) { "bloodcal.upcoming" } else { "omacal.upcoming" };
         // Fixed IPC arguments, no output retained, and no orphaned process
         // if the shell is unavailable. The widget keeps its polling fallback.
         if let Ok(mut child) = tokio::process::Command::new("/usr/bin/qs")
-            .args(["ipc", "-n", "-p", "/usr/share/omarchy/shell", "call", "--", "omacal.upcoming", "refresh"])
+            .args(["ipc", "-n", "-p", "/usr/share/omarchy/shell", "call", "--", target, "refresh"])
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null()).kill_on_drop(true).spawn() {
             if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await.is_err() {

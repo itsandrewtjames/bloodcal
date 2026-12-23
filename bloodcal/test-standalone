@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Exercise a fresh, unconnected Linux installation. Never point this at real data.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+if [[ ${1:-} != --session || ${BLOODCAL_TEST_HOME:-} != "$HOME" ]]; then
+    root=$(mktemp -d)
+    trap 'rm -rf "$root"' EXIT
+    mkdir -p "$root"/{runtime,bin,config,data}
+    chmod 700 "$root/runtime"
+    PREFIX="$root" ./install-linux
+    env -i HOME="$root" BLOODCAL_TEST_HOME="$root" PATH="$root/bin:/usr/bin:/bin" \
+        XDG_CONFIG_HOME="$root/config" XDG_RUNTIME_DIR="$root/runtime" \
+        XDG_DATA_HOME="$root/data" XDG_STATE_HOME="$root/state" \
+        LANG=C.UTF-8 \
+        dbus-run-session -- "$PWD/test-standalone" --session
+    exit
+fi
+printf '#!/bin/sh\ntouch "$HOME/called-omacal"\nexit 99\n' >"$HOME/bin/omacal"
+chmod +x "$HOME/bin/omacal"
+cd "$HOME"
+bloodcal engine cli-help | grep 'bloodcal-engine agenda' >/dev/null
+bloodcal engine skill install --json >"$HOME/install"
+grep -q 'bloodcal-engine events create' "$HOME/.agents/skills/bloodcal-engine/SKILL.md"
+printf '%s\n' '{"installed":{"client_id":"test","client_secret":"example"}}' >"$HOME/test.json"
+bloodcal google-client "$HOME/test.json"
+[[ $(stat -c %a "$XDG_CONFIG_HOME/bloodcal/config.toml") == 600 ]]
+if bloodcal google-client "$HOME/test.json" 2>/dev/null; then exit 1; fi
+db="$XDG_DATA_HOME/com.bloodcal.app/bloodcal.db"
+mkdir -p "$XDG_DATA_HOME/com.omacal.app"
+echo untouched >"$XDG_DATA_HOME/com.omacal.app/omacal.db"
+status=0
+bloodcal engine calendars --json >"$HOME/missing" || status=$?
+[[ $status == 3 ]]
+echo 'output HEADLESS-1 mode 1280x850' >"$HOME/sway.conf"
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$HOME/sway.conf" >"$HOME/sway.log" 2>&1 &
+swaypid=$!
+cleanup() {
+    if (( $? )); then tail -25 "$HOME"/{sway,engine,native}.log 2>/dev/null || true; fi
+    kill "$swaypid" 2>/dev/null || true
+}
+trap cleanup EXIT
+wait_for() {
+    for attempt in {1..150}; do if "$@"; then return; fi; sleep .1; done
+    echo "Timed out waiting for $*" >&2; return 1
+}
+export SWAYSOCK="$XDG_RUNTIME_DIR/sway-ipc.$UID.$swaypid.sock"
+wait_for test -S "$SWAYSOCK"
+export WAYLAND_DISPLAY=wayland-1 GDK_BACKEND=wayland
+wait_for test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+dbus-update-activation-environment WAYLAND_DISPLAY GDK_BACKEND
+bloodcal full >"$HOME/engine.log" 2>&1 &
+pid=$!
+wait_for test -f "$db"
+wait_for test -S "$XDG_RUNTIME_DIR/bloodcal/ipc.sock"
+visible() { swaymsg -rt get_tree | grep -q "\"pid\": $1,"; }
+wait_for visible "$pid"
+sleep 1.5
+grim "$HOME/full.png"
+wtype -s 180 -k 3; sleep .35; grim "$HOME/month.png"
+if cmp -s "$HOME/full.png" "$HOME/month.png"; then exit 1; fi
+bloodcal engine calendars --json | python3 -c 'import sys,json; assert json.load(sys.stdin)["data"]==[]'
+bloodcal engine --quit
+wait "$pid"
+python3 - "$db" <<'PY'
+import datetime, sqlite3, sys
+now = datetime.datetime.now().replace(hour=10, minute=0)
+start = int(now.timestamp()*1000)
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("insert into accounts (id,google_sub,email,created_at,provider) values(1,'local:device','test@example.invalid',0,'local')")
+    db.execute("insert into calendars (id,account_id,google_id,summary,timezone,access_role,sync_enabled,color_hex) values(1,1,'test','Synthetic','UTC','owner',0,'#729afe')")
+    db.execute("insert into calendars(account_id,google_id,summary,timezone,access_role,sync_enabled,supports_events,supports_tasks) values(1,'local:tasks','Tasks','UTC','owner',0,0,1)")
+    db.execute("insert into events(calendar_id,google_id,summary,start_utc,end_utc,start_tz,end_tz,updated_at) values(1,'demo','Standalone example',?,?,'UTC','UTC',0)", (start, start+1800000))
+PY
+bloodcal engine events list --from "$(date +%F)" --to "$(date -d tomorrow +%F)" --json | grep -q "Standalone example"
+bloodcal >"$HOME/native.log" 2>&1 &
+
+native_visible() { swaymsg -rt get_tree | grep -q '"name": "BloodCal"'; }
+wait_for native_visible
+sleep 1
+wtype -s 180 -k g
+sleep 1.5
+grim "$HOME/connections.png"
+wtype -s 180 -k c
+sleep 1.5
+wait_for test -s "$XDG_DATA_HOME/bloodcal/preferences.json"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["connected"]' "$XDG_DATA_HOME/bloodcal/preferences.json"
+wtype -s 180 -k Escape
+sleep 1.5
+grim "$HOME/connected.png"
+if cmp -s "$HOME/connected.png" "$HOME/connections.png"; then exit 1; fi
+wtype -s 180 -k g
+sleep 1.5
+wtype -s 180 -k Return
+wait_for test -f "$XDG_STATE_HOME/bloodcal/engine.log"
+wait_for test -S "$XDG_RUNTIME_DIR/bloodcal/ipc.sock"
+sleep 1.5
+grim "$HOME/reopened.png"
+swaymsg -rt get_tree | python3 -c '
+import json, sys
+from pathlib import Path
+def windows(node):
+    if node.get("pid"):
+        yield node["pid"]
+    for child in node["nodes"]+node.get("floating_nodes", []):
+        yield from windows(child)
+def memory(pid):
+    path = Path("/proc") / str(pid)
+    own = next(int(line.split()[1]) for line in (path/"smaps_rollup").read_text().splitlines() if line.startswith("Pss:"))
+    for thread in (path/"task").iterdir():
+        for child in (thread/"children").read_text().split():
+            own += memory(child)
+    return own
+apps = {Path(f"/proc/{pid}/exe").resolve().name: memory(pid) for pid in windows(json.load(sys.stdin))}
+assert set(apps) == {"bloodcal", "bloodcal-engine"}, apps
+print("Window process trees in MiB PSS", {app: round(kib/1024, 1) for app,kib in apps.items()})
+'
+bloodcal engine tasks add "Offline task" --due "$(date +%F)" --json
+bloodcal engine tasks --all --json | grep -q "Offline task"
+bloodcal engine --quit
+sleep 1
+swaymsg kill >/dev/null
+[[ ! -e "$HOME/called-omacal" && ! -e "$HOME/.agents/skills/omacal" ]]
+[[ $(cat "$XDG_DATA_HOME/com.omacal.app/omacal.db") == untouched ]]
+echo "Standalone calendar smoke tests passed"

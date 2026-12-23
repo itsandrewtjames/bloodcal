@@ -355,12 +355,21 @@ pub(crate) fn notification_for(d: &Due, tz: &str) -> Notification {
 /// one. So the button layouts this app can produce are enumerated here as
 /// categories, and [`un_category`] picks one per notification.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(bloodcal)]
+pub(crate) const UN_CATEGORY_JOIN: &str = "bloodcal.reminder.join";
+#[cfg(not(bloodcal))]
 pub(crate) const UN_CATEGORY_JOIN: &str = "omacal.reminder.join";
 /// A reminder with no conferencing link: Snooze alone.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(bloodcal)]
+pub(crate) const UN_CATEGORY_REMINDER: &str = "bloodcal.reminder";
+#[cfg(not(bloodcal))]
 pub(crate) const UN_CATEGORY_REMINDER: &str = "omacal.reminder";
 /// An answerable invitation on macOS: Accept / Decline / Maybe under Options.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(bloodcal)]
+pub(crate) const UN_CATEGORY_INVITE: &str = "bloodcal.invite";
+#[cfg(not(bloodcal))]
 pub(crate) const UN_CATEGORY_INVITE: &str = "omacal.invite";
 
 /// Which registered category a notification's actions call for — `""` for
@@ -498,7 +507,8 @@ impl DbusNotifier {
 impl Notifier for DbusNotifier {
     fn post(&self, n: &Notification) -> Result<(), NotifyError> {
         let mut builder = notify_rust::Notification::new();
-        builder.summary(&n.title).body(&n.body).appname("OmaCal");
+        let name = if cfg!(bloodcal) { "BloodCal" } else { "OmaCal" };
+        builder.summary(&n.title).body(&n.body).appname(name);
         if n.sticky {
             // See `Notification::sticky` for why this is urgency and not
             // just a timeout. It does not pierce do-not-disturb: Omarchy's

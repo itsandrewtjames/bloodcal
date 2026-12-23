@@ -1,5 +1,6 @@
 <!-- ui/src/App.svelte -->
 <script lang="ts">
+  import { appName } from './lib/brand';
   import { responsesIdle, responseCheckpoint, reconcileResponses } from './lib/responses.svelte';
   import {
     pendingChanges, pendingCheckpoint, reconcilePending, holdChange, releaseHold, commitChange,
@@ -2268,7 +2269,7 @@
           await reload();
           await refreshInvites();
         } catch (e) {
-          error = `The response was saved, but OmaCal could not refresh: ${e}`;
+          error = `The response was saved, but ${appName} could not refresh: ${e}`;
           // A later reply may have requested another pass during the failed
           // one. Catch per iteration so that request is never discarded.
         }
@@ -2306,7 +2307,7 @@
       await refreshStatus();
       await reload();
     } catch (e) {
-      error = `The change was made, but OmaCal could not refresh from Google: ${e}`;
+      error = `The change was made, but ${appName} could not refresh from Google: ${e}`;
     } finally {
       busy = false;
     }
@@ -2331,7 +2332,7 @@
       healing = null;
     },
     onsyncfailure: (e: unknown) => {
-      writeError = `The change was made, but OmaCal could not refresh from Google: ${e}`;
+      writeError = `The change was made, but ${appName} could not refresh from Google: ${e}`;
     },
   };
 

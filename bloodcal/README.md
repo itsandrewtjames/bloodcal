@@ -1,6 +1,6 @@
 # BloodCal
 
-BloodCal is a native Blood calendar for Linux. It stores local events and tasks separately from OmaCal. You can also connect it to an installed OmaCal account through the OmaCal CLI. [Compare features](PARITY.md) and [see the M1 Max measurements](PROFILE.md).
+BloodCal runs on Linux without an OmaCal installation. The native Blood window handles local calendars and shows connected events. Full Calendar provides account setup, sync, advanced editing and background reminders. It uses the MIT-licensed Rust and Svelte code in this fork. [Compare features](PARITY.md) and [see the M1 Max measurements](PROFILE.md).
 
 ## Open your calendar
 
@@ -16,7 +16,7 @@ Run `./run-linux` after building. If you installed the launcher, run `bloodcal`.
 | Create or quick create | N or Q |
 | Open, save, or go back | Enter, Ctrl+Enter, Esc |
 | Search, list upcoming events, or manage tasks | /, F, X |
-| Link or disconnect OmaCal | G |
+| Manage connections and open Full Calendar | G |
 | Commands or settings | Ctrl+K or comma |
 | Help, refresh, or fullscreen | F1, F5, F11 |
 
@@ -40,25 +40,46 @@ Subscribe with `./run-linux subscribe NAME HTTPS_URL`. List feeds with `subscrip
 
 The local data folder is `$XDG_DATA_HOME/bloodcal` or `~/.local/share/bloodcal`. Back it up before moving to a different machine. Import and export cover local items. The iCalendar parser accepts floating local times, single-day all-day events, tasks and simple daily, weekly, monthly or yearly recurrence. It rejects unsupported time zones, UTC event times, overnight events and complex rules. A failed sync leaves the last valid feed available.
 
-## Connect OmaCal
+## Full Calendar and accounts
 
-Set up accounts in OmaCal. Check that `omacal calendars --json` works in the same environment that starts BloodCal. Press G to connect for this session. Local remains the default destination. The event editor lets you choose a connected calendar. F5 refreshes the view. Press G again to disconnect.
+Run `bloodcal full` or press **G**, then **Enter** in the native window. Choose **Connect calendar** to set up Google, iCloud, CalDAV or a WebCal feed. Accounts and credentials stay separate from other calendar applications. BloodCal never imports another application's credentials.
 
-The connection uses the installed OmaCal CLI and its existing credentials. Keep OmaCal running for remote writes. Guest-free timed meetings that you organize can be edited after a fresh check. Linked repeating edits affect the selected occurrence. Invitations require confirmation before a response is sent. If a write times out, check the original calendar before retrying.
+For Google, this source build needs your own Google desktop OAuth client. Enable the Calendar API for that client, download its desktop JSON file and run `bloodcal google-client /path/to/client.json`. This writes a private config file at `$XDG_CONFIG_HOME/bloodcal/config.toml` (default `~/.config/bloodcal/config.toml`) and refuses to overwrite an existing file. Sign in from Full Calendar. A running Secret Service is needed to retain account secrets.
+
+In the native window press **G**, then **C** to show or hide connected calendars. This preference persists. Press **F5** to reload. Local remains the default destination for new events. Local JSON items stay in the native window. The Full Calendar database lives under `$XDG_DATA_HOME/com.bloodcal.app`. Use the connected calendar destination for items you want synced.
+
+Keep Full Calendar running for sync, invitation responses, connected writes and account reminders. Closing its window can leave the service in the tray. Run `bloodcal engine --quit` to stop it. If a write times out, check the connected calendar before retrying. The native bridge waits synchronously for replies.
+
+```sh
+bloodcal engine cli-help
+bloodcal engine calendars --json
+bloodcal engine tasks --all --json
+bloodcal engine doctor
+```
+
+The Omarchy widget is opt-in under Full Calendar settings. Its commands require `bloodcal-engine` on your desktop session's PATH.
 
 ## Build and verify on Linux
 
 Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or later, LLD, GNU patch, and the Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, FreeType, Fontconfig and Vulkan development packages. Extract the matching [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `~/.local/opt/bloodcal` or export `WGPU_PREFIX` pointing to a directory containing `include/webgpu/` and `lib/libwgpu_native.so`.
 
+The bundled engine also needs Rust, Cargo, Node.js, npm, GTK 3, WebKitGTK 4.1 and the Tauri Linux build dependencies. The desktop smoke test uses Sway, grim, wtype, D-Bus and Python 3. Run these commands in the bloodcal directory.
+
 ```sh
+./build-engine
+./build-engine --test
 ./build-linux
 ./test-cli
 ./test-commands
 ./test-transfer
-./run-linux
+./test-standalone
+./install-linux
+bloodcal
 ```
 
-The build typechecks the locked dependencies, stages their sources in a temporary directory and compiles them together with the app. This works around Blood 0.0.19 rejecting the UI toolkit's inline ELF declarations when compiled as an external dependency. Unit tests run before linking the GPU renderer. The CLI and transfer tests use Python 3 and run against the final binary with an isolated data directory.
+The installer copies both programs, launchers, the wgpu library and a desktop entry under `~/.local` by default. Set `PREFIX` to select another installation prefix. Keep its `bin` directory on PATH. Rebuild and reinstall to update.
+
+The native build typechecks the locked dependencies, stages their sources in a temporary directory and compiles them together with the app. This works around Blood 0.0.19 rejecting the UI toolkit's inline ELF declarations when compiled as an external dependency. Unit tests run before linking the GPU renderer. The CLI and transfer tests use Python 3 and run against the final binary with an isolated data directory.
 
 ## Linux graphics
 

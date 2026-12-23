@@ -1,5 +1,6 @@
 <!-- ui/src/lib/EventForm.svelte -->
 <script lang="ts">
+  import { appName } from './brand';
   import { dateFormat } from './date.svelte';
   import { onMount } from 'svelte';
   import { clockFormat } from './clock.svelte';
@@ -1099,7 +1100,7 @@
     {/if}
     {#if isCustom}
       <p class="hint">
-        OmaCal cannot write this rule. Choosing any other option replaces it.
+        {appName} cannot write this rule. Choosing any other option replaces it.
       </p>
     {/if}
     </div>
@@ -1274,7 +1275,7 @@
              itself, which is the server's decision and not this app's, and
              saying so is better than letting a user find out either way. -->
         <p class="hint" data-testid="attendee-hint">
-          Attendees are recorded on the event. OmaCal does not send
+          Attendees are recorded on the event. {appName} does not send
           invitations; a server that handles scheduling may.
         </p>
       {/if}

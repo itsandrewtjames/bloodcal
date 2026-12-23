@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Install the two built executables and their launchers under a user prefix.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+prefix=${PREFIX:-$HOME/.local}
+dest="$prefix/lib/bloodcal"
+wgpu=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
+[[ -x bloodcal && -x bloodcal-engine && -r "$wgpu/lib/libwgpu_native.so" ]] || {
+    echo 'Build the native app and engine, then set WGPU_PREFIX to the wgpu installation.' >&2
+    exit 1
+}
+for file in "$prefix/bin/bloodcal" "$prefix/bin/bloodcal-engine"; do
+    if [[ -e $file && ! -L $file ]]; then
+        echo "Refusing to overwrite $file" >&2
+        exit 1
+    fi
+done
+install -d "$prefix/bin" "$dest/lib" "$prefix/share/applications"
+for file in bloodcal bloodcal-engine run-linux open-engine google-client; do
+    install -m755 "$file" "$dest/$file.new"
+    mv -f "$dest/$file.new" "$dest/$file"
+done
+install -m644 "$wgpu/lib/libwgpu_native.so" "$dest/lib/libwgpu_native.so.new"
+mv -f "$dest/lib/libwgpu_native.so.new" "$dest/lib/libwgpu_native.so"
+install -m644 ../LICENSE "$dest/LICENSE"
+install -m644 bloodcal.desktop "$prefix/share/applications/"
+ln -sfn ../lib/bloodcal/run-linux "$prefix/bin/bloodcal"
+ln -sfn ../lib/bloodcal/bloodcal-engine "$prefix/bin/bloodcal-engine"

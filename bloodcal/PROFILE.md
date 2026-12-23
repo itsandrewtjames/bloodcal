@@ -1,5 +1,19 @@
 # M1 Max calendar comparison
 
+## Standalone build with both windows open
+
+On the M1 Max, three fresh installations of the standalone build used a median **347.4 MiB PSS combined**. The native window showed its connections panel next to Full Calendar, with one synthetic event and an on-device task list. The separately built engine includes WebKit. Use the combined figures when estimating the cost of keeping both windows open.
+
+| Run | Native Blood, MiB | Full Calendar, MiB | Combined, MiB |
+| --- | ---: | ---: | ---: |
+| 1 | 40.2 | 306.6 | 346.8 |
+| 2 | 41.3 | 306.1 | 347.4 |
+| 3 | 40.2 | 307.6 | 347.8 |
+
+[Reproduce the test](test-standalone) with `./test-standalone` after building. It samples proportional memory from Linux smaps_rollup for both window process trees 1.5 seconds after the second window's IPC socket becomes available. Both windows share a 1280 × 850 headless Sway output. These are short startup snapshots. Display size, event count and timing differ from the earlier comparison below, so the figures cannot establish a performance advantage over OmaCal.
+
+## Earlier native-only comparison
+
 BloodCal at `7f53e2a` ran through wgpu and the Asahi Vulkan driver. Aurora recorded fragment work in every trial. Both applications drew event titles in month view. BloodCal used its local calendar with the OmaCal connection disabled.
 
 ## Five runs per app

@@ -49,7 +49,7 @@ fn display_detail_event(event: Event, detail: DisplayDetail) -> Event {
     result
 }
 
-pub fn load_details(event: Event) -> Event needs { std.sys.Process } {
+pub fn load_details(event: Event) -> Event needs { std.sys.Process, std.sys.Env } {
     let result = event.clone()
     result.can_edit = false
     result.can_reply = false
@@ -80,7 +80,7 @@ fn draw_details(s: State, mut v: ui.View<Msg>) {
         if s.panel == "rsvp" {
             v.text("reply-heading", "Confirm response", title)
             v.text("reply-question", "Send ${s.response} for ${e.title}?", body)
-            v.text("reply-warning", "OmaCal will submit your response to the organizer.", label)
+            v.text("reply-warning", "The calendar service will submit your response to the organizer.", label)
             v.row("reply-actions", ui.Box { gap: 8.0 }) { mut v =>
                 v.button_box("send", "Send response", .Hug, .Hug, active, .SendReply)
                 v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)

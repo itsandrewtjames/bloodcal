@@ -60,8 +60,7 @@ export function storeHoldsShift(
  */
 export function landedButNotStored(error: unknown): boolean {
   const s = String(error);
-  return s.includes('The event was created on Google, but OmaCal could not record it locally')
-    || s.includes('The change was saved, but OmaCal could not record it locally');
+  return /The (?:event was created on Google|change was saved), but (?:OmaCal|BloodCal) could not record it locally/.test(s);
 }
 
 /** `seq` is null while held (a question is open) and set once committed.

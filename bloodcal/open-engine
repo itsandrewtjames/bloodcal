@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+engine="$(dirname "$(readlink -f "$0")")/bloodcal-engine"
+[[ -x "$engine" ]] || exit 127
+# Detach from Blood's captured process streams and its timeout.
+state="${XDG_STATE_HOME:-$HOME/.local/state}/bloodcal"
+umask 077
+mkdir -p "$state"
+setsid -f "$engine" </dev/null >"$state/engine.log" 2>&1

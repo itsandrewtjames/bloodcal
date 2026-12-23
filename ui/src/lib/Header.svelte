@@ -1,5 +1,6 @@
 <!-- ui/src/lib/Header.svelte -->
 <script lang="ts">
+  import { isBloodCal } from './brand';
   import { caldavReauthMessage, reauthMessage, syncLight, tzChangeMessage, type AppStatus } from './status';
   import { zoneName } from './zonename.svelte';
   import type { Calendar } from './calendars';
@@ -649,7 +650,7 @@
      works, and a red banner for "a new version exists" would teach users to
      ignore red. Below the reauth banner because a broken sign-in outranks an
      available update in every sense a user cares about. -->
-{#if update && !updateDismissed}
+{#if !isBloodCal && update && !updateDismissed}
   <p class="notice" data-testid="update-banner">
     <!-- Two shapes of the same notice. The AppImage gets a button because
          there the update is one file write the app can do itself; every

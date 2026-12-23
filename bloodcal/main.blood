@@ -5,7 +5,7 @@ enum Msg {
     New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
     Cancel, Query(ui.FieldChange), Scope(bool), Tick, Refresh, Link, Full,
     Step(i64), Open, Destination(u64), RemoveSelected,
-    Reply(str), SendReply, EditLinked, Join(str), Weather, Quick, Preview, Drop(u64, std.time.Date, i64)
+    Reply(str), SendReply, EditLinked, Join(str), Weather, Quick, Preview, Drop(u64, std.time.Date, i64), OpenCalendar
 }
 
 struct State {
@@ -34,7 +34,7 @@ struct State {
     ticks: u64 = 0
 }
 
-fn refresh(mut s: State) needs { std.sys.Process } {
+fn refresh(mut s: State) needs { std.sys.Process, std.sys.Env } {
     let start = bloodcal.calendar.grid_start(s.day)
     let end = std.time.add_days(start, 41)
     if s.view == 2 && (s.prefs.rolling || s.prefs.week_days != 7) {
@@ -55,10 +55,16 @@ fn refresh(mut s: State) needs { std.sys.Process } {
         if s.fetched != span {
             s.linked_rows.clear()
             s.fetched = ""
-            if linked_events(start, end) is .Some(items) {
-                for e in items { s.linked_rows.push(Event { remote: true, ..e.clone() }) }
-                s.fetched = span.clone()
-            } else { s.notice = "OmaCal unavailable. Showing local events only." }
+            if linked_calendars() is .Some(calendars) {
+                s.connected = calendars.clone()
+                if linked_events(start, end, calendars) is .Some(items) {
+                    for e in items { s.linked_rows.push(Event { remote: true, ..e.clone() }) }
+                    s.fetched = span.clone()
+                } else { s.notice = "Calendar service unavailable. Showing local events only." }
+            } else {
+                s.connected.clear()
+                s.notice = "Calendar service unavailable. Showing local events only."
+            }
             if linked_tasks() is .Some(tasks) {
                 for e in tasks {
                     if s.panel == "tasks" || (day_no(e.date) >= day_no(start) && day_no(e.date) <= day_no(end)) {
@@ -77,7 +83,7 @@ fn refresh(mut s: State) needs { std.sys.Process } {
     }
 }
 
-fn close_panel(mut s: State) needs { std.sys.Process } {
+fn close_panel(mut s: State) needs { std.sys.Process, std.sys.Env } {
     s.panel = ""
     s.editing = false
     s.single = false
@@ -85,7 +91,7 @@ fn close_panel(mut s: State) needs { std.sys.Process } {
     refresh(mut s)
 }
 
-fn begin_edit(mut s: State, index: u64) needs { std.sys.Process } {
+fn begin_edit(mut s: State, index: u64) needs { std.sys.Process, std.sys.Env } {
     if index >= s.events.len() { return }
     s.selected = index
     let e = s.events[index]
@@ -135,11 +141,11 @@ fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, st
         if deleting { ok = linked_delete(e) }
         else if replacement is .Some(item) {
             if e.remote && item.repeat != e.repeat {
-                s.notice = "Change a linked repeat rule in OmaCal."
+                s.notice = "Change this repeat rule in the full calendar."
                 return
             }
             if !item.reminder.is_empty() {
-                s.notice = "OmaCal manages linked reminders. Clear the reminder field to continue."
+                s.notice = "The calendar service manages linked reminders. Clear the reminder field to continue."
                 return
             }
             if s.destination > 0 {
@@ -148,7 +154,7 @@ fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, st
         }
         s.fetched = ""
         if !ok {
-            s.notice = "OmaCal did not confirm this change. Refresh before retrying."
+            s.notice = "The calendar service did not confirm this change. Refresh before retrying."
             return
         }
     } else {
@@ -350,7 +356,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                     s.fetched = ""
                     close_panel(mut s)
                     s.notice = "Response submitted."
-                } else { s.notice = "OmaCal did not confirm your response. Check it before retrying." }
+                } else { s.notice = "The calendar service did not confirm your response. Check it before retrying." }
             }
         }
         .Join(url) => {
@@ -372,15 +378,25 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 } else { s.notice = "Could not reload local events." }
             }
         }
+        .OpenCalendar => {
+            if !open_calendar_engine() { s.notice = "Could not open the calendar and account settings. Start BloodCal with its launcher." }
+        }
         .Link => {
             s.fetched = ""
             s.linked_rows.clear()
-            if s.linked { s.connected.clear(); s.linked = false }
-            else if linked_calendars() is .Some(calendars) {
+            if s.linked {
+                s.connected.clear()
+                s.linked = false
+            } else if linked_calendars() is .Some(calendars) {
                 s.connected = move calendars
                 s.linked = true
-            } else { s.notice = "Could not load OmaCal. Check that its CLI is installed and configured." }
-            close_panel(mut s)
+            } else {
+                s.notice = "Could not reach the calendar service. Open calendar and accounts to check setup."
+                return move cmds
+            }
+            s.prefs.connected = s.linked
+            if !write_prefs(s.prefs) { s.notice = "Connection preference could not be saved." }
+            refresh(mut s)
         }
         .Tick => { tick(mut s); cmds.after(std.time.millis(30000), .Tick) }
         .Full => cmds.fullscreen()
@@ -397,6 +413,7 @@ pub fn main() -> u8 {
         let d = bloodcal.calendar.today()
         let prefs = read_prefs()
         let state = State { view: prefs.default_view, prefs: prefs.clone(), day: d, now: d, theme: palette(), local: move events, editor: new_editor(d) }
+        state.linked = prefs.connected
         if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
         refresh(mut state)
         provide { ui.WindowHost } {

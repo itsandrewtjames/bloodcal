@@ -1,5 +1,6 @@
 <!-- ui/src/lib/CalendarList.svelte -->
 <script lang="ts">
+  import { appName } from './brand';
   import { tick } from 'svelte';
   import {
     byAccount, calendarInk, setCalendarLabel, setCalendarColor, setCalendarSelected, setCalendarsShown, setCalendarSync,
@@ -264,7 +265,7 @@
             <button type="button" disabled={busy.has(c.id) || !c.label_override} onclick={() => saveLabel(c, true)}>Use provider name</button>
             <button type="button" onclick={() => (editingLabel = null)}>Cancel</button>
           </div>
-          <p class="hint">Only in OmaCal. Provider name: {c.provider_summary ?? c.summary}</p>
+          <p class="hint">Only in {appName}. Provider name: {c.provider_summary ?? c.summary}</p>
         </form>
       {/if}
       {#if picking === c.id}

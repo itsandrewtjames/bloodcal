@@ -31,19 +31,23 @@ use std::path::{Path, PathBuf};
 /// The skill, at compile time, from the same file the repo publishes —
 /// `skills/omacal/SKILL.md` — so the repo copy and the embedded copy cannot
 /// diverge within one commit, and the embedded copy cannot lag the binary.
+#[cfg(bloodcal)]
+pub(crate) const SKILL_MD: &str = include_str!(concat!(env!("OUT_DIR"), "/bloodcal-skill.md"));
+#[cfg(not(bloodcal))]
 pub(crate) const SKILL_MD: &str = include_str!("../../skills/omacal/SKILL.md");
 
 /// The ownership marker's file name. Its presence is the whole claim.
-const MARKER: &str = ".managed-by-omacal";
+const MARKER: &str = if cfg!(bloodcal) { ".managed-by-bloodcal" } else { ".managed-by-omacal" };
+const NAME: &str = if cfg!(bloodcal) { "bloodcal-engine" } else { "omacal" };
 
 /// Where the canonical copy lives under a home: `~/.agents/skills/omacal`.
 fn canonical_dir(home: &Path) -> PathBuf {
-    home.join(".agents").join("skills").join("omacal")
+    home.join(".agents").join("skills").join(NAME)
 }
 
 /// Where Claude Code reads skills from: `~/.claude/skills/omacal`.
 fn claude_dir(home: &Path) -> PathBuf {
-    home.join(".claude").join("skills").join("omacal")
+    home.join(".claude").join("skills").join(NAME)
 }
 
 /// What one `skill install` did, for both registers to print.
@@ -65,13 +69,13 @@ pub(crate) struct Installed {
 fn write_owned(dir: &Path) -> Result<(), String> {
     if dir.symlink_metadata().is_ok() && !dir.join(MARKER).exists() {
         return Err(format!(
-            "{} exists and does not carry {MARKER} — it looks hand-authored, and omacal \
+            "{} exists and does not carry {MARKER} — it looks hand-authored, and {NAME} \
              will not overwrite it. Move it aside and re-run.",
             dir.display()
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(MARKER), "installed by `omacal skill install`\n")
+    std::fs::write(dir.join(MARKER), format!("installed by `{NAME} skill install`\n"))
         .map_err(|e| e.to_string())?;
     std::fs::write(dir.join("SKILL.md"), SKILL_MD).map_err(|e| e.to_string())?;
     Ok(())
@@ -102,7 +106,7 @@ pub(crate) fn install(home: &Path) -> Result<Installed, String> {
                     claude_link = Some(link.display().to_string());
                 } else {
                     return Err(format!(
-                        "{} is a symlink to somewhere else — omacal will not replace it. \
+                        "{} is a symlink to somewhere else — {NAME} will not replace it. \
                          Remove it and re-run.",
                         link.display()
                     ));
@@ -118,7 +122,7 @@ pub(crate) fn install(home: &Path) -> Result<Installed, String> {
                 } else {
                     return Err(format!(
                         "{} exists and does not carry {MARKER} — it looks hand-authored, and \
-                         omacal will not overwrite it. Move it aside and re-run.",
+                         {NAME} will not overwrite it. Move it aside and re-run.",
                         link.display()
                     ));
                 }
@@ -128,7 +132,11 @@ pub(crate) fn install(home: &Path) -> Result<Installed, String> {
 
     // The pre-0.7.1 name, wherever a hand copy of it lingers: named, never
     // touched. The one machine known to have one is the author's.
+    #[cfg(bloodcal)]
+    let legacy = Vec::new();
+    #[cfg(not(bloodcal))]
     let mut legacy = Vec::new();
+    #[cfg(not(bloodcal))]
     for dir in [
         home.join(".claude").join("skills").join("omacal-calendar"),
         home.join(".agents").join("skills").join("omacal-calendar"),
@@ -196,8 +204,8 @@ mod tests {
     /// property everything else here rides on.
     #[test]
     fn the_binary_carries_the_repos_skill() {
-        assert!(SKILL_MD.starts_with("---\nname: omacal\n"), "frontmatter names the skill");
-        assert!(SKILL_MD.contains("omacal events create"), "the write surface is taught");
+        assert!(SKILL_MD.starts_with(&format!("---\nname: {NAME}\n")), "frontmatter names the skill");
+        assert!(SKILL_MD.contains(&format!("{NAME} events create")), "the write surface is taught");
         assert!(SKILL_MD.len() > 2_000, "a real skill, not a stub");
     }
 
@@ -222,7 +230,7 @@ mod tests {
     fn install_writes_the_canonical_copy_and_claims_it() {
         let h = home();
         let done = install(h.path()).unwrap();
-        let dir = h.path().join(".agents/skills/omacal");
+        let dir = h.path().join(".agents/skills").join(NAME);
         assert_eq!(done.canonical, dir.display().to_string());
         assert_eq!(std::fs::read_to_string(dir.join("SKILL.md")).unwrap(), SKILL_MD);
         assert!(dir.join(MARKER).exists());
@@ -237,7 +245,7 @@ mod tests {
         let h = home();
         std::fs::create_dir_all(h.path().join(".claude")).unwrap();
         let done = install(h.path()).unwrap();
-        let link = h.path().join(".claude/skills/omacal");
+        let link = h.path().join(".claude/skills").join(NAME);
         assert_eq!(done.claude_link.as_deref(), Some(link.display().to_string().as_str()));
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(link.join("SKILL.md")).unwrap(), SKILL_MD);
@@ -250,7 +258,7 @@ mod tests {
     #[test]
     fn an_unmarked_directory_is_never_touched() {
         let h = home();
-        let theirs = h.path().join(".agents/skills/omacal");
+        let theirs = h.path().join(".agents/skills").join(NAME);
         std::fs::create_dir_all(&theirs).unwrap();
         std::fs::write(theirs.join("SKILL.md"), "mine, hands off").unwrap();
         let err = install(h.path()).unwrap_err();
@@ -258,12 +266,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(theirs.join("SKILL.md")).unwrap(), "mine, hands off");
 
         let h2 = home();
-        std::fs::create_dir_all(h2.path().join(".claude/skills/omacal")).unwrap();
-        std::fs::write(h2.path().join(".claude/skills/omacal/SKILL.md"), "also mine").unwrap();
+        std::fs::create_dir_all(h2.path().join(".claude/skills").join(NAME)).unwrap();
+        std::fs::write(h2.path().join(".claude/skills").join(NAME).join("SKILL.md"), "also mine").unwrap();
         let err2 = install(h2.path()).unwrap_err();
         assert!(err2.contains("hand-authored"), "{err2}");
     }
 
+    #[cfg(not(bloodcal))]
     /// A legacy `omacal-calendar` copy is reported by name and left alone.
     #[test]
     fn the_old_name_is_named_and_never_touched() {
@@ -282,10 +291,10 @@ mod tests {
     fn refresh_rewrites_owned_copies_and_nothing_else() {
         let h = home();
         install(h.path()).unwrap();
-        let owned = h.path().join(".agents/skills/omacal/SKILL.md");
+        let owned = h.path().join(".agents/skills").join(NAME).join("SKILL.md");
         std::fs::write(&owned, "stale instructions for an old binary").unwrap();
 
-        let foreign = h.path().join(".claude/skills/omacal");
+        let foreign = h.path().join(".claude/skills").join(NAME);
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("SKILL.md"), "hand-authored, no marker").unwrap();
 

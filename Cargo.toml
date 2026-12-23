@@ -21,3 +21,9 @@ tracing   = "0.1"
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+
+[profile.standalone]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1

@@ -1,7 +1,6 @@
 namespace bloodcal
 
-// OmaCal's CLI expands recurring occurrences and reads its synced database.
-// Calling linked_events explicitly opts into the integration.
+// The bundled calendar engine expands recurring occurrences from its synced database.
 @derive(std.Json)
 pub struct BridgeCalendar {
     id: i64, summary: str, color_hex: Option<str>,
@@ -32,8 +31,23 @@ struct BridgeDetail { description: Option<str>, guests: Vec<BridgeGuest>, organi
 @derive(std.Json)
 struct BridgeDetails { ok: bool, data: BridgeDetail }
 
-fn bridge_command(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("omacal")
+fn engine_path(variable: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var(variable) else { return .None }
+    if !path.starts_with("/") || path == "/" { return .None }
+    .Some(path)
+}
+
+fn open_calendar_engine() -> bool needs { std.sys.Process, std.sys.Env } {
+    let .Some(path) = engine_path("BLOODCAL_OPEN_ENGINE") else { return false }
+    let cmd = std.sys.command(path)
+    std.sys.timeout(mut cmd, 5000000000)
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !out.timed_out && (out.status is .Code { code: 0 })
+}
+
+fn bridge_command(args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let .Some(path) = engine_path("BLOODCAL_ENGINE") else { return .None }
+    let cmd = std.sys.command(path)
     for arg in args { std.sys.arg(mut cmd, arg.clone()) }
     std.sys.arg(mut cmd, "--json")
     std.sys.timeout(mut cmd, 15000000000)
@@ -78,18 +92,17 @@ fn bridge_parse_events(raw: str, calendars: Vec<BridgeCalendar>) -> Option<Vec<E
     .Some(events)
 }
 
-pub fn linked_calendars() -> Option<Vec<BridgeCalendar>> needs { std.sys.Process } {
+pub fn linked_calendars() -> Option<Vec<BridgeCalendar>> needs { std.sys.Process, std.sys.Env } {
     let raw = bridge_command(["calendars"]) ?? ""
     let cals = try { std.json.decode<BridgeCalendars>(raw)? } catch { _ => return .None }
     if !cals.ok { return .None }
     .Some(cals.data)
 }
 
-pub fn linked_events(from: std.time.Date, through: std.time.Date) -> Option<Vec<Event>> needs { std.sys.Process } {
+fn linked_events(from: std.time.Date, through: std.time.Date, calendars: Vec<BridgeCalendar>) -> Option<Vec<Event>> needs { std.sys.Process, std.sys.Env } {
     if std.time.days_from_civil(through) < std.time.days_from_civil(from) { return .None }
-    let .Some(cals) = linked_calendars() else { return .None }
     let raw = bridge_command(["events", "list", "--from", std.time.format_date(from), "--to", std.time.format_date(through)]) ?? ""
-    let .Some(events) = bridge_parse_events(raw, cals) else { return .None }
+    let .Some(events) = bridge_parse_events(raw, calendars) else { return .None }
     .Some(events)
 }
 
@@ -127,7 +140,7 @@ fn bridge_identity(id: str) -> Option<Vec<str>> {
     .Some(parts)
 }
 
-fn bridge_occurrence(id: str) -> Option<Event> needs { std.sys.Process } {
+fn bridge_occurrence(id: str) -> Option<Event> needs { std.sys.Process, std.sys.Env } {
     let .Some(parts) = bridge_identity(id) else { return .None }
     let ms = try { std.num.parse_i64(parts[2])? } catch { _ => return .None }
     if ms > 9223372036854 { return .None }
@@ -141,11 +154,11 @@ fn bridge_occurrence(id: str) -> Option<Event> needs { std.sys.Process } {
     .None
 }
 
-fn bridge_occurrence_exists(id: str) -> bool needs { std.sys.Process } {
+fn bridge_occurrence_exists(id: str) -> bool needs { std.sys.Process, std.sys.Env } {
     bridge_occurrence(id).is_some()
 }
 
-fn linked_unchanged(before: Event) -> bool needs { std.sys.Process } {
+fn linked_unchanged(before: Event) -> bool needs { std.sys.Process, std.sys.Env } {
     let .Some(current) = bridge_occurrence(before.id) else { return false }
     if before.title != current.title || before.time != current.time || before.end_time != current.end_time ||
        before.location != current.location || before.calendar != current.calendar ||
@@ -154,7 +167,7 @@ fn linked_unchanged(before: Event) -> bool needs { std.sys.Process } {
     (detail.description ?? "") == before.notes
 }
 
-fn bridge_can_write(id: str) -> Option<BridgeDetail> needs { std.sys.Process } {
+fn bridge_can_write(id: str) -> Option<BridgeDetail> needs { std.sys.Process, std.sys.Env } {
     let .Some(parts) = bridge_identity(id) else { return .None }
     if !bridge_occurrence_exists(id) { return .None }
     let raw = bridge_command(["events", "show", parts[1].clone()]) ?? ""
@@ -163,7 +176,7 @@ fn bridge_can_write(id: str) -> Option<BridgeDetail> needs { std.sys.Process } {
     .Some(detail.data)
 }
 
-fn bridge_write(args: Vec<str>) -> bool needs { std.sys.Process } {
+fn bridge_write(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Env } {
     let raw = bridge_command(args) ?? ""
     let ack = try { std.json.decode<BridgeAck>(raw)? } catch { _ => return false }
     ack.ok
@@ -202,14 +215,14 @@ fn bridge_create_args(event: Event, calendar_id: str) -> Option<Vec<str>> {
 }
 
 // Writes require an explicit caller action and a calendar ID.
-pub fn linked_create(event: Event, calendar_id: str) -> bool needs { std.sys.Process } {
+pub fn linked_create(event: Event, calendar_id: str) -> bool needs { std.sys.Process, std.sys.Env } {
     let .Some(args) = bridge_create_args(event, calendar_id) else { return false }
     bridge_write(args)
 }
 
 // Only guest-free events owned by the account are eligible. The CLI edits
 // the selected occurrence when the event belongs to a series.
-pub fn linked_update(event: Event) -> bool needs { std.sys.Process } {
+pub fn linked_update(event: Event) -> bool needs { std.sys.Process, std.sys.Env } {
     let .Some(parts) = bridge_identity(event.id) else { return false }
     let .Some(detail) = bridge_can_write(event.id) else { return false }
     if event.all_day || event.title.trim().is_empty() || !bridge_safe_value(event.title) ||
@@ -223,7 +236,7 @@ pub fn linked_update(event: Event) -> bool needs { std.sys.Process } {
     bridge_write(args)
 }
 
-pub fn linked_delete(event: Event) -> bool needs { std.sys.Process } {
+pub fn linked_delete(event: Event) -> bool needs { std.sys.Process, std.sys.Env } {
     let .Some(parts) = bridge_identity(event.id) else { return false }
     let .Some(detail) = bridge_can_write(event.id) else { return false }
     let args = Vec.new<str>()
@@ -239,7 +252,7 @@ test "bridge accepts only valid linked identities" {
     assert bridge_identity("omacal:0:1000").is_none()
 }
 
-test "bridge reads guest details from OmaCal JSON" {
+test "bridge reads guest details from calendar engine JSON" {
     let raw = r##"{"ok":true,"data":{"description":"Sample note","organizer":true,"recurring":false,"guests":[{"email":"guest@example.test","name":"Guest","response":"accepted","optional":false,"isSelf":false}]}}"##
     let detail = try { std.json.decode<BridgeDetails>(raw)? } catch { _ => { assert false; return } }
     assert detail.data.guests.len() == 1

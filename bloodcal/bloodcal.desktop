@@ -1,9 +1,14 @@
 [Desktop Entry]
 Type=Application
 Name=BloodCal
-Comment=Manage local calendars and view connected OmaCal events
+Comment=Manage events, tasks and calendar accounts
 Exec=bloodcal
 Icon=office-calendar
 Terminal=false
 Categories=Office;Calendar;
 Keywords=Agenda;Events;Tasks;
+Actions=FullCalendar;
+
+[Desktop Action FullCalendar]
+Name=Full Calendar and Accounts
+Exec=bloodcal full

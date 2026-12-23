@@ -29,7 +29,7 @@ fn moved_event(e: Event, date: std.time.Date, hour: i64) -> Option<Event> {
     .Some(result)
 }
 
-fn preview_drop(mut s: State, i: u64, d: std.time.Date, hour: i64) needs { std.sys.Process } {
+fn preview_drop(mut s: State, i: u64, d: std.time.Date, hour: i64) needs { std.sys.Process, std.sys.Env } {
     if i >= s.events.len() { return }
     let e = s.events[i]
     if e.read_only { s.notice = "Subscribed calendars are read-only."; return }

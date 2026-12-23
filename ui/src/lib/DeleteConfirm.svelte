@@ -1,5 +1,6 @@
 <!-- ui/src/lib/DeleteConfirm.svelte -->
 <script lang="ts">
+  import { appName } from './brand';
   import ConfirmPanel from './ConfirmPanel.svelte';
   import type { Rect } from './position';
   import type { EventDetail } from './eventdetail';
@@ -118,7 +119,7 @@
            attendee hint names. Nothing at all for an event nobody else is on. -->
       {#if guests > 0}
         <p class="notice" data-testid="delete-no-mail-notice">
-          OmaCal emails nobody about this; a server that handles scheduling may.
+          {appName} emails nobody about this; a server that handles scheduling may.
         </p>
       {/if}
     {:else if ownCopy}
@@ -128,7 +129,7 @@
            "Show meetings I've declined" is on, which is what makes it go. -->
       <p class="notice" data-testid="delete-own-copy-notice">
         You are a guest on this event, so removing it declines it: Google tells {organizer}, and
-        {organizer} and the other guests keep it. OmaCal then hides it, unless "Show meetings I've
+        {organizer} and the other guests keep it. {appName} then hides it, unless "Show meetings I've
         declined" is on in Settings → Appearance.
       </p>
     {:else if guests > 0}

@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
-app="$(dirname "$(readlink -f "$0")")/bloodcal"
+here="$(dirname "$(readlink -f "$0")")"
+app="$here/bloodcal"
+export BLOODCAL_ENGINE="$here/bloodcal-engine"
+export BLOODCAL_OPEN_ENGINE="$here/open-engine"
+case ${1:-} in
+    engine|full)
+        if [[ ! -x $BLOODCAL_ENGINE ]]; then
+            echo "BloodCal engine missing. Run $here/build-engine in the source checkout." >&2
+            exit 127
+        fi
+        shift
+        exec "$BLOODCAL_ENGINE" "$@"
+        ;;
+    google-client) shift; exec "$here/google-client" "$@" ;;
+esac
 prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
-export LD_LIBRARY_PATH="$prefix/lib:$prefix/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$here/lib:$prefix/lib:$prefix/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # Only override Vulkan selection for the Aurora driver on Apple silicon.
 # Respect caller-provided Vulkan driver selections and leave CLI calls alone.

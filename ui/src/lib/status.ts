@@ -1,3 +1,4 @@
+import { appName } from './brand';
 import { invoke } from '@tauri-apps/api/core';
 
 export type AppStatus = {
@@ -181,7 +182,7 @@ export function caldavReauthMessage(emails: string[]): string {
  * cannot drift from what the grid is actually drawing.
  */
 export function tzChangeMessage(newZone: string, shownZone: string): string {
-  return `This machine moved to ${newZone}, but times are still shown in ${shownZone}. Restart OmaCal to catch up.`;
+  return `This machine moved to ${newZone}, but times are still shown in ${shownZone}. Restart ${appName} to catch up.`;
 }
 
 /** "just now" / "4 min ago" / "2 h ago" — deliberately coarse. */

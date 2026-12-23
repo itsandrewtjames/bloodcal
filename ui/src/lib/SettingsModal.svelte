@@ -1,5 +1,6 @@
 <!-- ui/src/lib/SettingsModal.svelte -->
 <script lang="ts">
+  import { appName, isBloodCal } from './brand';
   import { DEFAULT_MEETING_FORMAT, meetingLabel } from '../../../packaging/omarchy-plugin/Timeline.mjs';
   import { DATE_FORMATS, type DateFormat } from './datefmt';
   import { onMount, tick } from 'svelte';
@@ -1079,6 +1080,20 @@
    *  note. Only a failure has anything to say here: a browser coming up is its
    *  own confirmation. */
   let aboutNote = $state<string | null>(null);
+  let widgetBusy = $state(false);
+  let widgetNote = $state<{ text: string; error: boolean } | null>(null);
+  async function installWidget() {
+    widgetBusy = true;
+    widgetNote = null;
+    try {
+      await invoke('install_widget');
+      widgetNote = { text: 'Omarchy widget installed.', error: false };
+    } catch (e) {
+      widgetNote = { text: String(e), error: true };
+    } finally {
+      widgetBusy = false;
+    }
+  }
   /** "Check now" (#259): in flight, then what it found. A failure is an
    *  answer of its own, never "you have the latest". */
   let checking = $state(false);
@@ -1275,7 +1290,7 @@
         </div>
       </div>
       <p class="hint">
-        Only calendars OmaCal can write to are offered; if the choice ever
+        Only calendars {appName} can write to are offered; if the choice ever
         stops being writable, creates fall back to your primary.
       </p>
 
@@ -1324,7 +1339,7 @@
           {#each DATE_FORMATS as f}<option value={f.value}>{f.label}</option>{/each}
         </select></div>
       </div>
-      <p class="hint">Used for displayed dates throughout OmaCal. Native date pickers follow your system’s format.</p>
+      <p class="hint">Used for displayed dates throughout {appName}. Native date pickers follow your system’s format.</p>
 
       <div class="row">
         <label class="lab" for="time-format">Show times as</label>
@@ -1348,7 +1363,7 @@
         </div>
       </div>
       <p class="hint">
-        Applies everywhere OmaCal prints a time, including the hour ruler down
+        Applies everywhere {appName} prints a time, including the hour ruler down
         the side of Day and Week.
       </p>
 
@@ -1368,8 +1383,8 @@
         </div>
       </div>
       <p class="hint">
-        Every time OmaCal shows reads in this zone — the grid, reminders, the
-        bar widget's feed. Applying restarts OmaCal, which is what makes all
+        Every time {appName} shows reads in this zone — the grid, reminders, the
+        bar widget's feed. Applying restarts {appName}, which is what makes all
         of them agree.
       </p>
 
@@ -1399,10 +1414,10 @@
           disabled={!settings}
           onchange={(e) => toggleQuitOnClose(e.currentTarget.checked)}
         />
-        Closing the window quits OmaCal
+        Closing the window quits {appName}
       </label>
       <p class="hint">
-        Off by default: closing hides the window and OmaCal keeps running, so
+        Off by default: closing hides the window and {appName} keeps running, so
         reminders still arrive and the bar widget stays fed. Turn this on and
         a close ends the app — nothing will fire until you open it again.
       </p>
@@ -1426,7 +1441,7 @@
       <p class="hint">
         Running in the background keeps reminders firing and the bar widget
         fed, without opening a window — open it any time from the widget, the
-        tray, or your app launcher. Choosing not to start OmaCal means
+        tray, or your app launcher. Choosing not to start {appName} means
         notifications arrive only once you have opened it yourself.
       </p>
 
@@ -1475,7 +1490,7 @@
           Use the Omarchy font
         </label>
         <p class="hint">
-          Draws OmaCal in the font you chose for Omarchy. Omarchy's fonts are
+          Draws {appName} in the font you chose for Omarchy. Omarchy's fonts are
           monospace, which is wider, so titles in narrow event blocks cut off
           sooner.
         </p>
@@ -1502,7 +1517,7 @@
           </div>
         </div>
         <p class="hint">
-          Hyprland tiles OmaCal and closes or moves it from the keyboard, so a
+          Hyprland tiles {appName} and closes or moves it from the keyboard, so a
           title bar there only repeats the compositor and costs a bar's height
           of calendar. Following the desktop hides the frame there and shows
           it on any other desktop, where the frame is what you grab. Takes
@@ -1511,7 +1526,7 @@
       {/if}
 
       <div class="row">
-        <label class="lab" for="default-view">Open OmaCal on</label>
+        <label class="lab" for="default-view">Open {appName} on</label>
         <div class="inline">
           <select
             id="default-view"
@@ -1527,7 +1542,7 @@
         </div>
       </div>
       <p class="hint">
-        Which of the five views OmaCal opens next time. Last view reopens
+        Which of the five views {appName} opens next time. Last view reopens
         wherever you left off instead of a fixed one.
       </p>
 
@@ -1597,7 +1612,7 @@
         </div>
         <p class="hint">
           Text, controls and the calendar together, applied when you let go.
-          Useful where the screen's own scaling doesn't reach OmaCal, as when
+          Useful where the screen's own scaling doesn't reach {appName}, as when
           it runs on Windows under WSL.
           {#if (settings?.interfaceScalePercent ?? 100) !== 100}
             <button type="button" class="scale-reset" onclick={() => void saveInterfaceScale(100)}>Back to 100%</button>
@@ -1672,7 +1687,7 @@
         <p class="hint">
           0% is opaque; 50% is as clear as the canvas goes, in 0.1% steps.
           Inactive applies when another window has focus.
-          {#if settings?.desktop === 'omarchy'}Omarchy blends every window a little on its own, so OmaCal starts at 4% to match, and the compositor's share stays on top.{/if}
+          {#if settings?.desktop === 'omarchy'}Omarchy blends every window a little on its own, so {appName} starts at 4% to match, and the compositor's share stays on top.{/if}
         </p>
       </section>
       {/if}
@@ -1872,6 +1887,18 @@
         {/if}
       </p>
 
+      {#if isBloodCal && settings && settings.desktop !== 'macos'}
+        <div class="inline">
+          <button type="button" disabled={widgetBusy} onclick={installWidget}>
+            {widgetBusy ? 'Installing…' : 'Install Omarchy widget'}
+          </button>
+          {#if widgetNote}
+            <span class="rownote" class:err={widgetNote.error} role="status">{widgetNote.text}</span>
+          {/if}
+        </div>
+        <p class="hint">Install or update the calendar widget in Omarchy's bar settings.</p>
+      {/if}
+
       <div class="inline">
         <label class="check">
           <input
@@ -2032,7 +2059,7 @@
           </select>
           {#if sectionsNote && sectionsWhere === 'days'}<span class="rownote" class:err={sectionsNote.kind === 'error'} data-testid="menubar-sections-note">{sectionsNote.text}</span>{/if}
         </div>
-        <p class="hint">Days after today show up to six events, then "+N more" opens OmaCal on that day.</p>
+        <p class="hint">Days after today show up to six events, then "+N more" opens {appName} on that day.</p>
       </section>
       <!-- #216: blocks kept on the calendar so nobody books the hour, which
            should not be named as the next meeting or remind anybody. One
@@ -2232,7 +2259,7 @@
             {#if replaces !== null}
               <p class="hint" data-testid="caldav-replaces">
                 {caldavEmail.trim()} is connected to {replaces} now. This
-                replaces it: calendars that are only there leave OmaCal.
+                replaces it: calendars that are only there leave {appName}.
                 Nothing is deleted on that server.
                 {#if reconnecting === null && caldavForm === 'caldav'}
                   To keep both, use another account name here.
@@ -2287,7 +2314,7 @@
             {/if}
             <p class="hint">
               Read-only: the feed syncs with everything else and cannot be
-              edited from OmaCal.
+              edited from {appName}.
             </p>
             <div class="provider-row">
               <button type="submit" disabled={webcalBusy}>
@@ -2307,7 +2334,7 @@
              inlines a file this small as a data: URI, which the CSP's
              `img-src 'self'` refuses, so an import would paint nothing. The
              shapes are src-tauri/icons/icon.svg's; change both together. -->
-        <svg class="mark" viewBox="0 0 512 512" role="img" aria-label="OmaCal">
+        <svg class="mark" viewBox="0 0 512 512" role="img" aria-label={appName}>
           <rect x="16" y="16" width="480" height="480" rx="112" fill="#0F1420" />
           <rect x="112" y="150" width="288" height="48" rx="24" fill="#8DA9F0" />
           <circle cx="136" cy="256" r="24" fill="#F97316" />
@@ -2315,14 +2342,22 @@
           <rect x="112" y="314" width="192" height="48" rx="24" fill="#8DA9F0" />
         </svg>
         <p>
+          {#if isBloodCal}
+            BloodCal is a local calendar and task manager.
+          {:else}
           OmaCal is a native desktop calendar for Google Calendar, iCloud and
           any CalDAV server. Your events live in a database on this machine and
           your account tokens in your keyring, so nothing of yours passes
           through a server of ours.
+          {/if}
         </p>
         <p>
+          {#if isBloodCal}
+            Based on OmaCal by Extreme Labs, distributed under the MIT licence.
+          {:else}
           It is made by Extreme Labs and it is open source, under the MIT
           licence. Pull requests, issues and feedback are all welcome.
+          {/if}
         </p>
         <p>
           The Tokyo Night, Catppuccin and Rosé Pine themes are their authors'
@@ -2330,10 +2365,15 @@
           projects — used with thanks.
         </p>
         <div class="links">
+          {#if !isBloodCal}
           <a href="https://github.com/x3me/omacal" onclick={e => { e.preventDefault(); openLink('repository'); }}>GitHub repository</a>
           <a href="https://omacal.app" onclick={e => { e.preventDefault(); openLink('site'); }}>omacal.app</a>
+          {/if}
           <button type="button" onclick={() => { onclose(); onshortcuts?.(); }}>Keyboard shortcuts</button>
         </div>
+        {#if isBloodCal}
+          <p class="hint">Run <code>bloodcal engine cli-help</code> for command-line help.</p>
+        {:else}
         <div class="updates section-start">
           <label class="check">
             <input
@@ -2372,6 +2412,7 @@
           release list whether a newer version is out. GitHub sees the version
           and your IP address.
         </p>
+        {/if}
         {#if aboutNote}<p class="note err" role="alert" data-testid="about-note">{aboutNote}</p>{/if}
       </div>
 
@@ -2426,7 +2467,7 @@
         <div class="alert-style-hint" data-testid="macos-notifications-hint">
           <p class="hint">
             To keep notifications on screen until you act, choose Alerts for
-            OmaCal in System Settings &gt; Notifications.
+            {appName} in System Settings &gt; Notifications.
           </p>
           <button type="button" onclick={openNotificationSettings}>Open</button>
         </div>
@@ -2510,7 +2551,7 @@
   </div>
   {/each}
   </div>
-  {#if version}<p class="version" data-testid="app-version">OmaCal {version}</p>{/if}
+  {#if version}<p class="version" data-testid="app-version">{appName} {version}</p>{/if}
 </div>
 
 <style>

@@ -9,6 +9,7 @@ struct Preferences {
     default_view: u64 = 3
     hide_done: bool = false
     quiet: str = ""
+    connected: bool = false
 }
 
 fn read_prefs() -> Preferences needs { std.sys.Fs, std.sys.Env } {

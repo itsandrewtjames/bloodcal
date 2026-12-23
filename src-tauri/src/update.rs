@@ -61,7 +61,7 @@ pub struct UpdateNotice {
 /// And the user's own switch (`settings::update_check`): the check asks a
 /// third party, so it is theirs to turn off.
 pub(crate) fn may_check(demo: bool, enabled: bool) -> bool {
-    !demo && enabled
+    !cfg!(bloodcal) && !demo && enabled
 }
 
 /// Whether this process may replace itself — the gate on the banner's
@@ -80,7 +80,7 @@ pub(crate) fn may_check(demo: bool, enabled: bool) -> bool {
 /// channels keep the notice-only banner. And demo stays out for
 /// `may_check`'s reason: a download is network traffic.
 pub(crate) fn may_self_update(is_appimage: bool, is_macos: bool, demo: bool) -> bool {
-    (is_appimage || is_macos) && !demo
+    !cfg!(bloodcal) && (is_appimage || is_macos) && !demo
 }
 
 /// Whether this process is running out of an AppImage. The AppImage runtime
@@ -238,6 +238,9 @@ const COULD_NOT_CHECK: &str = "Could not check for updates. Try again later.";
 /// makes no network traffic whoever asks.
 #[tauri::command]
 pub(crate) async fn check_for_update(app: AppHandle) -> Result<Option<UpdateNotice>, String> {
+    if cfg!(bloodcal) {
+        return Err("This build updates through BloodCal.".into());
+    }
     if !may_check(app.state::<crate::AppState>().demo, true) {
         return Err("Demo mode does not check for updates.".into());
     }
@@ -456,7 +459,7 @@ mod tests {
     #[test]
     fn demo_mode_never_checks_for_updates() {
         assert!(!may_check(true, true));
-        assert!(may_check(false, true));
+        assert_eq!(may_check(false, true), !cfg!(bloodcal));
     }
 
     /// The user's switch: off is off, demo or not.
@@ -486,8 +489,8 @@ mod tests {
     /// from any platform's test run.
     #[test]
     fn only_a_non_demo_appimage_or_macos_build_may_self_update() {
-        assert!(may_self_update(true, false, false));
-        assert!(may_self_update(false, true, false), "signed macOS lost its button");
+        assert_eq!(may_self_update(true, false, false), !cfg!(bloodcal));
+        assert_eq!(may_self_update(false, true, false), !cfg!(bloodcal));
         assert!(!may_self_update(false, false, false), "a packaged build offered to replace itself");
         assert!(!may_self_update(true, false, true), "demo offered to make network traffic");
         assert!(!may_self_update(false, true, true), "demo on macOS offered network traffic");

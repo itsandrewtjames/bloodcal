@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+export BLOODCAL_STANDALONE=1 VITE_BLOODCAL=1
+export TAURI_CONFIG="$(node -e '
+const config = require("./src-tauri/tauri.conf.json")
+config.app.windows[0].title = "BloodCal"
+console.log(JSON.stringify({
+  productName: "bloodcal-engine", identifier: "com.bloodcal.app",
+  mainBinaryName: "bloodcal-engine", app: {windows: config.app.windows},
+  build: {frontendDist: "../ui/dist-bloodcal"}, plugins: {updater: null}
+}))')"
+if [[ ${1:-} == --test ]]; then
+    exec cargo test --locked --profile standalone --workspace --lib --features tauri/custom-protocol --no-fail-fast
+fi
+npm --prefix ui ci
+npm --prefix ui run build -- --outDir dist-bloodcal
+cargo build --locked --profile standalone -p omacal --bin omacal --features tauri/custom-protocol
+install -m755 target/standalone/omacal bloodcal/bloodcal-engine.new
+mv bloodcal/bloodcal-engine.new bloodcal/bloodcal-engine

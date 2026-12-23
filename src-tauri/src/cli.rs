@@ -683,7 +683,11 @@ fn print_detail_human(d: &Detail) {
 /// `tauri.conf.json`'s and moves only if that does, which `lib.rs` already
 /// promises never to do (it would move every user's data).
 pub(crate) fn db_path() -> Option<std::path::PathBuf> {
-    Some(app_data_dir()?.join("omacal.db"))
+    #[cfg(bloodcal)]
+    let name = "bloodcal.db";
+    #[cfg(not(bloodcal))]
+    let name = "omacal.db";
+    Some(app_data_dir()?.join(name))
 }
 
 /// The directory itself, shared with [`crate::logging`] so the log lands
@@ -696,14 +700,18 @@ pub(crate) fn app_data_dir() -> Option<std::path::PathBuf> {
     // second time with `#[cfg]` blocks, and the two had drifted apart on both
     // points; it calls this now.
     let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(bloodcal)]
+    let identifier = "com.bloodcal.app";
+    #[cfg(not(bloodcal))]
+    let identifier = "com.omacal.app";
     Some(if cfg!(target_os = "macos") {
-        home()?.join("Library/Application Support/com.omacal.app")
+        home()?.join("Library/Application Support").join(identifier)
     } else {
         std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| home().map(|h| h.join(".local/share")))?
-            .join("com.omacal.app")
+            .join(identifier)
     })
 }
 
@@ -1014,10 +1022,12 @@ fn print_json<T: Serialize>(data: &T) {
 }
 
 pub(crate) fn fail(json: bool, code: &str, message: &str, exit: i32) -> i32 {
+    #[cfg(bloodcal)]
+    let message = message.replace("omacal ", "bloodcal-engine ").replace("OmaCal", "BloodCal");
     if json {
         println!("{}", serde_json::json!({ "ok": false, "error": { "code": code, "message": message } }));
     } else {
-        eprintln!("omacal: {message}");
+        eprintln!("{}: {message}", if cfg!(bloodcal) { "bloodcal-engine" } else { "omacal" });
     }
     exit
 }
@@ -1037,14 +1047,24 @@ const LOGO: &str = include_str!("cli_logo.ans");
 /// stdout is a real terminal, colour is welcome (`NO_COLOR` unset), and a
 /// dumb terminal is not pretending otherwise. A pipe gets `USAGE` bare —
 /// escape codes in a script's captured help are noise someone greps around.
+fn usage_text() -> std::borrow::Cow<'static, str> {
+    if cfg!(bloodcal) {
+        let (commands, rest) = USAGE.split_once("UPDATING").unwrap();
+        let (_, output) = rest.split_once("OUTPUT").unwrap();
+        format!("{commands}OUTPUT{output}").replace("omacal", "bloodcal-engine").into()
+    } else {
+        USAGE.into()
+    }
+}
+
 fn print_help() {
     use std::io::IsTerminal;
     let dumb = std::env::var_os("TERM").is_some_and(|t| t == "dumb");
-    if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && !dumb {
+    if !cfg!(bloodcal) && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && !dumb {
         println!("\n{LOGO}");
         println!("  \x1b[1mYour calendar, at your command (line).\x1b[0m\n");
     }
-    println!("{USAGE}");
+    println!("{}", usage_text());
 }
 
 pub(crate) fn run(inv: Invocation) -> i32 {
@@ -1098,7 +1118,7 @@ pub(crate) fn run(inv: Invocation) -> i32 {
                     for old in &done.legacy {
                         println!("Note: {old} is the old hand-copied skill — this replaces it; remove it when convenient.");
                     }
-                    println!("It stays current by itself: every omacal run refreshes it after an update.");
+                    println!("The calendar refreshes this skill after an update.");
                 }
                 EXIT_OK
             }
@@ -1118,7 +1138,7 @@ pub(crate) fn run(inv: Invocation) -> i32 {
         return fail(
             inv.json,
             "no_database",
-            "no omacal database yet — launch omacal and connect an account first",
+            if cfg!(bloodcal) { "Open BloodCal Full Calendar and connect an account first" } else { "no omacal database yet — launch omacal and connect an account first" },
             EXIT_NO_DB,
         );
     }
@@ -1322,7 +1342,9 @@ pub(crate) fn maybe_run_and_exit() {
             std::process::exit(run(inv))
         }
         Some(Err(usage)) => {
-            eprintln!("omacal: {usage}\n\n{USAGE}");
+            #[cfg(bloodcal)]
+            let usage = usage.replace("omacal ", "bloodcal-engine ");
+            eprintln!("{}: {usage}\n\n{}", if cfg!(bloodcal) { "bloodcal-engine" } else { "omacal" }, usage_text());
             std::process::exit(EXIT_USAGE);
         }
     }
@@ -1382,7 +1404,7 @@ mod doctor {
             if db.exists() {
                 format!("{}", db.display())
             } else {
-                format!("missing — launch omacal and connect an account ({})", db.display())
+                format!("missing — launch the calendar and connect an account ({})", db.display())
             },
         );
 
@@ -1403,13 +1425,15 @@ mod doctor {
         // agent has nothing failing. Installed means the canonical copy is
         // this module's own (the marker is the claim, cli_skill.rs).
         let skill = std::env::var_os("HOME").map(|h| {
-            std::path::Path::new(&h).join(".agents/skills/omacal/.managed-by-omacal").exists()
+            std::path::Path::new(&h).join(if cfg!(bloodcal) { ".agents/skills/bloodcal-engine/.managed-by-bloodcal" } else { ".agents/skills/omacal/.managed-by-omacal" }).exists()
         });
         push(
             &mut checks,
             "agent skill",
             None,
             match skill {
+                Some(true) if cfg!(bloodcal) => "installed (~/.agents/skills/bloodcal-engine)".into(),
+                _ if cfg!(bloodcal) => "not installed — run bloodcal engine skill install".into(),
                 Some(true) => "installed (~/.agents/skills/omacal, auto-refreshed)".into(),
                 _ => "not installed — `omacal skill install` wires your agents".into(),
             },
@@ -1420,20 +1444,20 @@ mod doctor {
             "custom credentials",
             None,
             if std::env::var_os("HOME")
-                .map(|h| std::path::Path::new(&h).join(".config/omacal/config.toml").exists())
+                .map(|h| crate::client_config_path(std::path::Path::new(&h)).exists())
                 .unwrap_or(false)
             {
                 "config.toml present (own Google client in use)".into()
             } else {
-                "none (the official client)".into()
+                if cfg!(bloodcal) { "no custom client file".into() } else { "none (the official client)".into() }
             },
         );
 
         // Network, with the update endpoint doubling as the reachability
         // probe: one request answers both "is there internet" and "is a
         // newer omacal out".
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
-        if let Ok(rt) = rt {
+        #[cfg(not(bloodcal))]
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
             let latest = rt.block_on(async {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(5),

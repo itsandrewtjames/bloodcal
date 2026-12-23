@@ -1,3 +1,4 @@
+import { appName } from './brand';
 import { invoke } from '@tauri-apps/api/core';
 
 /** One day of forecast, exactly as `weather::DayWeather` serializes it. The
@@ -89,7 +90,7 @@ export const freshness = (
 export const sourceLine = (source: LocationSource | null | undefined): string => {
   switch (source) {
     case 'configured': return "set in the bar's weather panel";
-    case 'settings': return "set in OmaCal's settings";
+    case 'settings': return `set in ${appName}'s settings`;
     // The connection gave only a country, so this is a forecast for near
     // its middle — which can be hundreds of kilometres off, and says so.
     case 'country': return 'only the country is known from your connection — set your city in Settings';

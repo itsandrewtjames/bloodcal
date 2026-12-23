@@ -29,7 +29,7 @@ fn shortcuts(mut v: ui.View<Msg>) {
     v.key(.F { n: 11 }, plain, .Full)
     v.key(.Char { ch: 107 }, ui.Mods { cmd: true }, .Panel("commands"))
     v.key(.Char { ch: 44 }, plain, .Panel("prefs"))
-    v.key(.Char { ch: 103 }, plain, .Link)
+    v.key(.Char { ch: 103 }, plain, .Panel("connection"))
     v.key(.F { n: 5 }, plain, .Refresh)
     for i in 1..6u64 { v.key(.Char { ch: 48 + i.to_u32() }, plain, .View(i)) }
 }
@@ -71,6 +71,15 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
         } else if s.panel == "commands" {
             draw_palette(s, mut v, heading, button)
+        } else if s.panel == "connection" {
+            v.key(.Enter, ui.Mods {}, .OpenCalendar)
+            v.key(.Char { ch: 99 }, ui.Mods {}, .Link)
+            v.text("connection-title", "Calendar connections", heading)
+            v.text_box("connection-status", if s.linked { "Connected to the calendar service" } else { "Calendar service disconnected" }, .Fill, .Hug, body)
+            v.text_box("connection-help", "Enter opens the full calendar and accounts. C toggles connected calendars here.", .Fill, .Hug, body)
+            v.button_box("open-calendar", "Open calendar and accounts", .Hug, .Hug, active, .OpenCalendar)
+            v.button_box("toggle-connection", if s.linked { "Disconnect" } else { "Connect" }, .Hug, .Hug, button, .Link)
+            v.button_box("back", "Back to calendar", .Hug, .Hug, button, .Cancel)
         } else if s.panel == "prefs" {
             draw_preferences(s, mut v, heading, button, active, body)
         } else if s.panel == "quick" {
@@ -86,7 +95,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             draw_details(s, mut v)
         } else if s.panel == "help" {
             v.text("heading", "BloodCal shortcuts", heading)
-            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search the selected year", "G     Link or disconnect OmaCal", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
+            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search the selected year", "G     Calendar connections and accounts", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
                 v.text(line, line, body)
             }
             v.button_box("close", "Back to calendar", .Hug, .Hug, active, .Cancel)
@@ -123,7 +132,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.button_box("open", view_event_label(e), .Fill, .Hug, button, .Open)
                 } else { v.text_box("empty", "No events", .Fill, .Hug, body) }
                 v.button_box("refresh", "Refresh", .Hug, .Hug, button, .Refresh)
-                v.button_box("link", if s.linked { "Disconnect OmaCal" } else { "Link OmaCal" }, .Hug, .Hug, if s.linked { active } else { button }, .Link)
+                v.button_box("link", "Connections", .Hug, .Hug, if s.linked { active } else { button }, .Panel("connection"))
             }
         }
     }
