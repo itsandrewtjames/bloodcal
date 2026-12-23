@@ -21,6 +21,17 @@ fn safe_meeting_url(url: str) -> bool {
     host_chars > 0
 }
 
+fn open_meeting(url: str) -> bool needs { std.sys.Process } {
+    if !safe_meeting_url(url) { return false }
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url.clone())
+    std.sys.timeout(mut cmd, 5000000000u64)
+    try {
+        let result = std.sys.Process.run(cmd)?
+        !result.timed_out && (result.status is .Code { code: 0 })
+    } catch { _ => false }
+}
+
 fn draw_details(s: State, mut v: ui.View<Msg>) {
     let e = s.editor.original
     let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 24.0 } })

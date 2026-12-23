@@ -45,11 +45,36 @@ fn reminder_key(e: Event) -> str {
     })
 }
 
-fn reminder_notify(e: Event) -> bool needs { std.sys.Process } {
+fn reminder_notify(e: Event) -> bool needs { std.sys.Process, std.sys.Env } {
+    let launcher = std.sys.Env.var("BLOODCAL_LAUNCHER") ?? "bloodcal"
+    let when = "${std.time.format_date(e.date)} ${if e.all_day { "All day" } else { e.time }}"
+    // Omarchy treats leading flags as options and runs the first action on card click.
+    let headline = if e.title.starts_with("-") || e.title.is_empty() { "Reminder · ${e.title}" } else { e.title.clone() }
+    let card = std.sys.command("omarchy-notification-send")
+    for arg in ["--app-name", "BloodCal", "-i", "bloodcal", "-u", "normal", headline, when.clone()] {
+        std.sys.arg(mut card, arg.clone())
+    }
+    if safe_meeting_url(e.meeting) {
+        for arg in ["--action", "Join meeting", launcher.clone(), "--reminder-join"] {
+            std.sys.arg(mut card, arg.clone())
+        }
+    }
+    for arg in ["--action", "Open event", launcher.clone(), "--reminder-open",
+                "--action", "Snooze 5m", launcher.clone(), "--reminder-snooze",
+                "--with", reminder_key(e)] {
+        std.sys.arg(mut card, arg.clone())
+    }
+    std.sys.timeout(mut card, 2000000000u64)
+    let delivered = try {
+        let result = std.sys.Process.run(card)?
+        !result.timed_out && (result.status is .Code { code: 0 })
+    } catch { _ => false }
+    if delivered { return true }
+    // Other Linux desktops still receive standard notifications.
     let cmd = std.sys.command("notify-send")
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, e.title)
-    std.sys.arg(mut cmd, "${std.time.format_date(e.date)} ${if e.all_day { "All day" } else { e.time }}")
+    std.sys.arg(mut cmd, when)
     std.sys.timeout(mut cmd, 2000000000u64)
     try { let result = std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code { code: 0 }) } catch { _ => false }
 }
@@ -74,7 +99,7 @@ fn reminder_seen(log: ReminderLog, key: str) -> bool {
     false
 }
 
-fn reminder_dispatch(dir: str, events: Vec<Event>, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn reminder_dispatch(dir: str, events: Vec<Event>, now: i64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
     let lockpath = std.path.join(dir, "reminders.lock")
     let path = std.path.join(dir, "reminders.json")
     let fd = try { std.sys.Fs.open(lockpath, .ReadWriteCreateNoFollow)? } catch { _ => return }

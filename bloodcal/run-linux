@@ -27,4 +27,19 @@ case ${BLOODCAL_RENDERER:-auto} in
     software) export LIBGL_ALWAYS_SOFTWARE=1 ;;
     *) echo 'BLOODCAL_RENDERER must be auto or software' >&2; exit 2 ;;
 esac
+# The calendar's workspace rule can map a new window silently. Focus only
+# the process created by this notification, leaving existing drafts alone.
+if [[ ${1:-} == --reminder-open && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] && command -v hyprctl >/dev/null && command -v jq >/dev/null; then
+    target=$$
+    (
+        for _ in {1..40}; do
+            sleep .1
+            kill -0 "$target" 2>/dev/null || break
+            if hyprctl clients -j | jq -e --argjson pid "$target" 'any(.[]; .pid == $pid and .class == "bloodcal" and .mapped)' >/dev/null; then
+                hyprctl dispatch "hl.dsp.focus({ window = \"pid:$target\" })" || hyprctl dispatch focuswindow "pid:$target"
+                break
+            fi
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
 exec "$here/bloodcal" "$@"

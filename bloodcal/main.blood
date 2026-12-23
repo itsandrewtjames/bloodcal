@@ -472,14 +472,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 s.notice = if s.panel.is_empty() && s.selected >= s.events.len() { "Select a meeting first." }
                     else { "This event has no usable meeting link." }
             } else {
-                let cmd = std.sys.command("xdg-open")
-                std.sys.arg(mut cmd, url)
-                std.sys.timeout(mut cmd, 5000000000u64)
-                let opened = try {
-                    let result = std.sys.Process.run(cmd)?
-                    !result.timed_out && (result.status is .Code { code: 0 })
-                } catch { _ => false }
-                if !opened { s.notice = "Could not open the meeting." }
+                if !open_meeting(url) { s.notice = "Could not open the meeting." }
             }
         }
         .Weather => s.notice = weather_report(s.day)
@@ -546,6 +539,21 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        let action = args.len() == 2 && (args[0] == "--reminder-open" || args[0] == "--reminder-join" || args[0] == "--reminder-snooze")
+        let day = bloodcal.calendar.today()
+        if action {
+            // Never accept a meeting URL from a notification. Match a recent receipt
+            // and look the exact occurrence up again in the current calendar cache.
+            let receipt = try { std.json.decode<ReminderKey>(args[1])? } catch { _ => return 2 }
+            let .Some(date) = editor_date(receipt.date) else { return 2 }
+            day = date
+            let found = false
+            for r in recent_reminders() {
+                if r.key == args[1] { found = true; break }
+            }
+            if !found { return 4 }
+            if args[0] == "--reminder-snooze" { return if snooze(args[1], 5) { 0u8 } else { 4u8 } }
+        }
         if !args.is_empty() && args[0] == "outbox" { return outbox_cli(args) }
         if args.len() == 3 && args[0] == "snooze" {
             let alerts = recent_reminders()
@@ -567,12 +575,24 @@ pub fn main() -> u8 {
         }
         let d = bloodcal.calendar.today()
         let prefs = read_prefs()
-        let state = State { view: prefs.default_view, prefs: prefs.clone(), day: d, now: d, theme: palette(), local: move events, editor: new_editor(d) }
+        let state = State { view: prefs.default_view, prefs: prefs.clone(), day: day, now: d, theme: palette(), local: move events, editor: new_editor(day) }
         state.task_lists = load_task_lists()
         state.linked = prefs.connected
         if std.os.args().contains("--quick-add") { state.panel = "quick" }
         if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }
         refresh(mut state)
+        if action {
+            let index = state.events.len()
+            for i in 0..state.events.len() {
+                if reminder_key(state.events[i]) == args[1] { index = i; break }
+            }
+            if args[0] == "--reminder-join" {
+                if index >= state.events.len() || !open_meeting(state.events[index].meeting) { return 4 }
+                return 0
+            }
+            if index < state.events.len() { begin_edit(mut state, index) }
+            else { state.notice = "This event has changed or is no longer visible." }
+        }
         provide { ui.WindowHost } {
             let win = ui.Window.open(940.0, 690.0, "BloodCal", if light_palette(state.theme) { .Light } else { .Dark }, .Standard {})
             if !win.is_open() { return 2u8 }

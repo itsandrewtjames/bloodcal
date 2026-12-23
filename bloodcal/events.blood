@@ -309,9 +309,10 @@ fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys
         std.sys.Stdio.eprintln("Set HOME or an absolute XDG_DATA_HOME to use event storage.")
         return .Exit(1)
     }
-    if args.is_empty() || (args.len() == 1 && args[0] == "--quick-add") || (args[0] == "list" && args.len() == 1) {
+    let reminder = args.len() == 2 && (args[0] == "--reminder-open" || args[0] == "--reminder-join")
+    if reminder || args.is_empty() || (args.len() == 1 && args[0] == "--quick-add") || (args[0] == "list" && args.len() == 1) {
         let .Some(events) = load_events(std.path.join(dir, "events.json")) else { return .Exit(1) }
-        if args.is_empty() || args[0] == "--quick-add" {
+        if reminder || args.is_empty() || args[0] == "--quick-add" {
             return .Window(move events)
         }
         list_events(events)

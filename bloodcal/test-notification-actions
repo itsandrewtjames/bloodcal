@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(dirname "$(readlink -f "$0")")
+tmp=$(mktemp -d)
+trap 'kill ${pid:-} ${sw:-} 2>/dev/null || true; wait || true; rm -rf "$tmp"' EXIT
+export HOME=$tmp XDG_RUNTIME_DIR=$tmp XDG_DATA_HOME=$tmp/data XDG_CONFIG_HOME=$tmp/config XDG_CACHE_HOME=$tmp/cache XDG_STATE_HOME=$tmp/state
+unset DISPLAY SWAYSOCK WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS
+export WLR_BACKENDS=headless WLR_RENDERER=gles2 WLR_LIBINPUT_NO_DEVICES=1
+if [[ -r /dev/dri/renderD128 ]]; then export WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+umask 077
+unset HYPRLAND_INSTANCE_SIGNATURE
+export TZ=UTC
+command -v omarchy-notification-send >/dev/null || { echo 'Requires the Omarchy notification helper.' >&2; exit 1; }
+mkdir -p "$tmp/data/bloodcal/google" "$tmp/bin"
+export PATH="$tmp/bin:$PATH"
+# Exercise Omarchy's real argument parser, intercepting only the final D-Bus send.
+cat > "$tmp/bin/busctl" <<'SH'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+def hint(key):
+    return json.loads(args[args.index(key)+2])
+actions = hint('omarchy-actions')
+assert hint('omarchy-exec-argv') == actions[0]['argv']
+with open(os.environ['HOME']+'/cards', 'a') as out:
+    print(json.dumps(actions), file=out)
+SH
+printf '#!/bin/sh\necho "$1" >> "$HOME/opened"\n' >"$tmp/bin/xdg-open"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/bin/notify-send"
+chmod +x "$tmp/bin/"*
+printf 'output * mode 1280x800\ndefault_border none\n' > "$tmp/sway.conf"
+sway -c "$tmp/sway.conf" >"$tmp/sway.log" 2>&1 &
+sw=$!
+for _ in {1..60}; do [[ -S $tmp/wayland-1 ]] && break; sleep .1; done
+[[ -S $tmp/wayland-1 ]]
+export WAYLAND_DISPLAY=wayland-1
+python3 - "$root/run-linux" <<'PY'
+import datetime, json, pathlib, subprocess, sys, time
+home = pathlib.Path.home()
+data = home/'data/bloodcal'
+(data/'preferences.json').write_text('{"connected":true}')
+now = datetime.datetime.now().replace(second=0, microsecond=0)
+url = 'https://meet.example.invalid/one?a=1&b=2'
+rows = []
+for i, link in enumerate(['file:///unsafe', url]):
+    rows.append(dict(id=f'event{i}', summary=['--help', 'Studio meeting'][i],
+        start=dict(dateTime=now.isoformat()+'Z'), hangoutLink=link,
+        end=dict(dateTime=(now+datetime.timedelta(hours=1)).isoformat()+'Z'),
+        reminders=dict(overrides=[dict(method='popup', minutes=0)])))
+cal = dict(id='work', summary='Work', accessRole='owner', events=rows)
+account = dict(email='demo@example.invalid', access_token='', refresh_token='', expires_at=0, calendars=[cal])
+cache = data/'google/accounts.json'
+cache.write_text(json.dumps(dict(accounts=[account])))
+subprocess.run([sys.argv[1], 'remind'], check=True)
+cards = sorted(map(json.loads, (home/'cards').read_text().splitlines()), key=len)
+assert [[a['label'] for a in card] for card in cards] == [
+    ['Open event','Snooze 5m'], ['Join meeting','Open event','Snooze 5m']]
+join, show, snooze = [action['argv'] for action in cards[1]]
+assert all(a[0] == sys.argv[1] and url not in str(a) for a in (join,show,snooze))
+subprocess.run(join, check=True)
+assert (home/'opened').read_text().splitlines() == [url]
+subprocess.run(snooze, check=True)
+receipts = json.loads((data/'reminders.json').read_text())['receipts']
+scheduled = [r for r in receipts if r.get('again',0)]
+assert len(scheduled) == 1 and scheduled[0]['title'] == 'Studio meeting'
+assert 4 <= scheduled[0]['again'] - int(time.time()/60) <= 5
+app = subprocess.Popen(show)
+try:
+    time.sleep(1)
+    assert app.poll() is None
+    subprocess.run(['grim',str(home/'event.png')],check=True)
+    subprocess.run(['magick',str(home/'event.png'),'-gravity','center','-crop','550x440+0+0','+repage','-resize','180%',str(home/'dialog.png')],check=True)
+    text = subprocess.check_output(['tesseract',str(home/'dialog.png'),'stdout','--psm','11'],stderr=subprocess.DEVNULL,text=True)
+    assert 'Studio meeting' in text and 'When' in text, text
+    subprocess.run(['wtype','-M','shift','-k','j','-m','shift','-s','400'],check=True)
+    assert (home/'opened').read_text().splitlines() == [url, url]
+finally:
+    app.terminate()
+    app.wait()
+rows.pop()
+cache.write_text(json.dumps(dict(accounts=[account])))
+assert subprocess.run(join).returncode == 4
+assert (home/'opened').read_text().splitlines() == [url, url]
+print('Omarchy actions, exact event, snooze and stale meeting checks passed.')
+PY

@@ -106,7 +106,11 @@ The sync process refreshes the accounts before submitting pending writes. A fail
 
 Run `bloodcal skill install` to link the packaged Codex skill under $CODEX_HOME/skills or ~/.codex/skills. Reinstalling the app refreshes the linked instructions. An existing unrelated skill is preserved.
 
-Run bloodcal tray for the menu. The window checks reminders every 30 seconds using notify-send. Press **R** to snooze a recent reminder for 5, 15 or 60 minutes, or cancel a snooze. Use `bloodcal snooze local:ID MINUTES` for a local item. Running manual sync from the window requires setsid from util-linux. The optional systemd user units check reminders every minute and sync every ten minutes. They assume the default install location. To enable them, run
+Run `bloodcal tray` for the menu. The window checks reminders every 30 seconds. On Omarchy, reminder cards offer **Open event** and **Snooze 5m**. **Join meeting** appears first when the event has a supported HTTPS meeting link. Clicking the card runs its first action. Opening a reminder launches a separate BloodCal window for that occurrence. Snoozing affects only that occurrence.
+
+Actions work for recent reminders (up to 24 hours). BloodCal looks up meeting links in the current calendar cache when you click. If Omarchy’s notification helper is unavailable, BloodCal falls back to `notify-send` without the buttons.
+
+Press **R** to snooze a recent reminder for 5, 15 or 60 minutes, or cancel a snooze. Use `bloodcal snooze local:ID MINUTES` for a local item. Running manual sync from the window requires setsid from util-linux. The optional systemd user units check reminders every minute and sync every ten minutes. They assume the default install location. To enable them, run
 
 ```sh
 systemctl --user daemon-reload
@@ -128,3 +132,5 @@ done
 ```
 
 The suites use temporary profiles, mocked Google services and a loopback DAV server. The desktop test requires Sway, D-Bus, Python with dbus and GI bindings, grim, wtype, ImageMagick and Tesseract.
+
+On Omarchy, run `./test-notification-actions` to verify the action payloads, event window, meeting launch and snooze. It intercepts the D-Bus send and browser launch in a temporary profile.
