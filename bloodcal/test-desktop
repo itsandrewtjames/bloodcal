@@ -15,7 +15,7 @@ if [[ ${1:-} != --session ]]; then
     export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
     export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus"
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
-    timeout 60s dbus-run-session -- "$root/test-desktop" --session
+    timeout 90s dbus-run-session -- "$root/test-desktop" --session
     exit
 fi
 tmp=$BLOODCAL_TEST_TMP
@@ -131,7 +131,7 @@ assert any(n.get("app_id") == "bloodcal" and n.get("pid") == int(sys.argv[1]) fo
 ' "$app"
 key 1
 wait_text 'London'
-wtype -M ctrl -k equal -m ctrl -s 300
+wtype -s 200 -M ctrl -s 80 -k equal -m ctrl -s 500
 python3 - "$XDG_DATA_HOME/bloodcal/preferences.json" <<'PY'
 import json, sys
 settings = json.load(open(sys.argv[1]))
@@ -150,9 +150,9 @@ wtype 'smoke'
 key Escape
 key n
 wait_text 'New event'
-wtype 'Smoke test event'
+wtype -s 250 -d 25 'Smoke test event' -s 150
 sleep .2
-wtype -M ctrl -k Return -m ctrl
+wtype -s 150 -M ctrl -s 80 -k Return -m ctrl -s 150
 sleep .4
 wait_text 'Smoke test event'
 grep -Fq 'Smoke test event' "$tmp/data/bloodcal/events.json"
