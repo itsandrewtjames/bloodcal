@@ -18,7 +18,7 @@ Use the index from a fresh list when removing an event. Indices change after rem
 
 ## Build and verify on Linux
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or later, LLD, and the Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, FreeType, Fontconfig and Vulkan development packages. Extract the matching [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `~/.local/opt/bloodcal` or export `WGPU_PREFIX` pointing to a directory containing `include/webgpu/` and `lib/libwgpu_native.so`.
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Clang 16 or later, LLD, GNU patch, and the Wayland, xkbcommon, XCB, XCB RandR, HarfBuzz, FreeType, Fontconfig and Vulkan development packages. Extract the matching [wgpu-native v29.0.1.1 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) under `~/.local/opt/bloodcal` or export `WGPU_PREFIX` pointing to a directory containing `include/webgpu/` and `lib/libwgpu_native.so`.
 
 ```sh
 ./build-linux
@@ -28,7 +28,20 @@ Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19),
 
 The build typechecks the locked dependencies, stages their sources in a temporary directory and compiles them together with the app. This works around Blood 0.0.19 rejecting the UI toolkit's inline ELF declarations when compiled as an external dependency. Unit tests run before linking the GPU renderer. The CLI smoke tests run against the final binary with an isolated data directory.
 
-The launcher uses a local Mesa software Vulkan driver if present at `$WGPU_PREFIX/usr/share/vulkan/icd.d/lvp_icd.json`. Set `VK_DRIVER_FILES` to choose a different driver. No system graphics settings are changed.
+## Linux graphics
+
+`./run-linux` tries hardware Vulkan first. On Apple silicon systems using the Aurora kernel driver and Asahi ICD, the launcher opts this app into wgpu's support for drivers reporting a zero Vulkan conformance version. This is needed for the tested Borealis driver on the M1 Max. It may expose driver issues. The build applies the change only to the staged UI source. System graphics settings are unchanged.
+
+If opening a window returns status 2, auto mode retries with Mesa Lavapipe when installed at `$WGPU_PREFIX/usr/share/vulkan/icd.d/lvp_icd.json`. Explicit Vulkan driver settings take precedence in auto mode and disable the retry.
+
+```sh
+# Verify the device selected by Vulkan
+VK_LOADER_DEBUG=driver ./run-linux
+
+# Force a specific renderer for diagnosis
+BLOODCAL_RENDERER=apple ./run-linux
+BLOODCAL_RENDERER=software ./run-linux
+```
 
 ## Remaining work
 

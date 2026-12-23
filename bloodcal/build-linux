@@ -30,4 +30,5 @@ find pkg app -name package.blood -delete
 find pkg -name "*_tests.blood" -delete
 blood test -k bloodcal
 cp -R "$prefix/include/webgpu" pkg/ui/
+patch -p1 <"$(dirname "$out")/apple-gpu.patch"
 blood --db "$stage/gpu-store" build bloodcal.main -o "$out"

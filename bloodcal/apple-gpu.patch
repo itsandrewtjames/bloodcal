@@ -1,0 +1,15 @@
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -459,2 +459,12 @@
+     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
++    // Borealis exposes the M1 Max but reports Vulkan conformance 0.0.0.0.
++    // Only opt in when the launcher explicitly selects the Apple driver.
++    WGPUInstanceExtras extras = {0};
++    const char *apple_gpu = getenv("BLOODCAL_APPLE_GPU");
++    if (apple_gpu && strcmp(apple_gpu, "1") == 0) {
++        extras.chain.sType = (WGPUSType)WGPUSType_InstanceExtras;
++        extras.backends = WGPUInstanceBackend_Vulkan;
++        extras.flags = WGPUInstanceFlag_AllowUnderlyingNoncompliantAdapter;
++        idesc.nextInChain = &extras.chain;
++    }
+     g->instance = wgpuCreateInstance(&idesc);

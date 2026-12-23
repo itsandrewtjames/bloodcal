@@ -3,7 +3,33 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 prefix=${WGPU_PREFIX:-$HOME/.local/opt/bloodcal}
 export LD_LIBRARY_PATH="$prefix/lib:$prefix/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-if [[ -z ${VK_DRIVER_FILES:-} && -f "$prefix/usr/share/vulkan/icd.d/lvp_icd.json" ]]; then
-    export VK_DRIVER_FILES="$prefix/usr/share/vulkan/icd.d/lvp_icd.json"
-fi
-exec ./bloodcal "$@"
+
+# Only override Vulkan selection for the Aurora driver on Apple silicon.
+# Respect caller-provided Vulkan driver selections and leave CLI calls alone.
+if (( $# )); then exec ./bloodcal "$@"; fi
+apple=/usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+software="$prefix/usr/share/vulkan/icd.d/lvp_icd.json"
+case ${BLOODCAL_RENDERER:-auto} in
+    auto)
+        if [[ -n ${VK_DRIVER_FILES:-} || -n ${VK_ICD_FILENAMES:-} ]]; then
+            exec ./bloodcal
+        fi
+        if [[ -r $apple ]] && grep -qs '^DRIVER=aurora$' /sys/class/drm/renderD*/device/uevent; then
+            export BLOODCAL_APPLE_GPU=1 VK_DRIVER_FILES="$apple"
+        fi
+        if [[ ! -r $software ]]; then exec ./bloodcal; fi
+        # ui.run returns 2 when opening the native window fails.
+        ./bloodcal && exit 0 || status=$?
+        if (( status != 2 )); then exit "$status"; fi
+        echo 'BloodCal could not open a GPU window. Retrying with software Vulkan.' >&2
+        ;;
+    apple)
+        export BLOODCAL_APPLE_GPU=1 VK_DRIVER_FILES="$apple"
+        exec ./bloodcal
+        ;;
+    software) ;;
+    *) echo 'BLOODCAL_RENDERER must be auto, apple or software' >&2; exit 2 ;;
+esac
+unset BLOODCAL_APPLE_GPU
+export VK_DRIVER_FILES="$software"
+exec ./bloodcal
