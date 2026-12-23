@@ -4,13 +4,16 @@ namespace bloodcal
 struct DavCalendar { url: str, name: str, color: str = "", events: bool = true, tasks: bool = true, writable: bool = false }
 
 @derive(std.Json)
-struct DavItem { href: str, etag: str, calendar: str, color: str = "", raw: str, row: DavRow }
+struct DavItem { collection: str = "", href: str, etag: str, calendar: str, color: str = "", raw: str, row: DavRow }
 
 @derive(std.Json)
 struct DavStore {
     provider: str, url: str, username: str, secret_service: bool = false,
-    calendars: Vec<DavCalendar>, items: Vec<DavItem>
+    calendars: Vec<DavCalendar>, items: Vec<DavItem>, password_file: str = ""
 }
+
+@derive(std.Json)
+struct DavAccounts { accounts: Vec<DavStore> }
 
 struct DavHttp { status: str, body: str, location: str }
 
@@ -25,15 +28,29 @@ fn dav_read(dir: str) -> Option<DavStore> needs { std.sys.Fs } {
     } catch { _ => .None }
 }
 
-fn dav_save(dir: str, store: DavStore) -> bool needs { std.sys.Fs } {
-    let text = std.json.encode(store)
+fn dav_accounts(dir: str) -> Option<Vec<DavStore>> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dav_path(dir, "accounts.json"))? } catch { _ => return .None }
+    if !exists {
+        let .Some(store) = dav_read(dir) else { return .None }
+        return .Some([store])
+    }
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, "accounts.json"), 134217728)?
+        let text = bytes.to_str()?
+        let data = std.json.decode<DavAccounts>(text)?
+        .Some(data.accounts)
+    } catch { _ => .None }
+}
+
+fn dav_save_accounts(dir: str, accounts: Vec<DavStore>) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(DavAccounts { accounts: accounts.clone() })
     if text.len() > 134217728 { return false }
-    dav_put_file(dav_path(dir, "store.json"), text)
+    dav_put_file(dav_path(dir, "accounts.json"), text)
 }
 
 pub fn dav_ready() -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(dir) = data_dir() else { return false }
-    dav_read(dir).is_some()
+    dav_accounts(dir).is_some()
 }
 
 fn dav_put_file(path: str, text: str) -> bool needs { std.sys.Fs } {
@@ -101,6 +118,7 @@ fn dav_http(dir: str, provider: str, auth: str, url: str, method: str, depth: st
         let status = text[(text.len() - 3)..text.len()].clone()
         let payload = text[0..(text.len() - 4)].clone()
         if status == "301" || status == "302" || status == "307" || status == "308" {
+            if method == "PUT" || method == "DELETE" { return .None }
             let headers = try {
                 let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, "headers.tmp"), 65536)?
                 bytes.to_str()?
@@ -177,8 +195,8 @@ fn dav_fetch_items(dir: str, provider: str, auth: str, calendars: Vec<DavCalenda
                 let etag = dav_xml_first(block, "getetag")
                 let raw = dav_xml_first(block, "calendar-data")
                 if href.is_empty() || raw.is_empty() { return .None }
-                let .Some(row) = dav_row(raw, cal.writable && dav_clean_value(etag)) else { continue }
-                items.push(DavItem { href, etag, calendar: cal.name.clone(), color: cal.color.clone(), raw, row })
+                let .Some(row) = dav_row(raw, cal.writable && dav_strong_etag(etag)) else { continue }
+                items.push(DavItem { collection: cal.url.clone(), href, etag, calendar: cal.name.clone(), color: cal.color.clone(), raw, row })
             }
         }
     }
@@ -188,7 +206,7 @@ fn dav_fetch_items(dir: str, provider: str, auth: str, calendars: Vec<DavCalenda
 fn dav_refresh(dir: str, store: DavStore, auth: str) -> Option<DavStore> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let .Some(calendars) = dav_discover(dir, store.provider, auth, store.url) else { return .None }
     let .Some(items) = dav_fetch_items(dir, store.provider, auth, calendars.clone()) else { return .None }
-    .Some(DavStore { provider: store.provider.clone(), url: store.url.clone(), username: store.username.clone(), secret_service: store.secret_service, calendars, items })
+    .Some(DavStore { provider: store.provider.clone(), url: store.url.clone(), username: store.username.clone(), secret_service: store.secret_service, password_file: store.password_file.clone(), calendars, items })
 }
 
 fn dav_secret_command(store: DavStore, operation: str) -> std.sys.Command {
@@ -220,7 +238,7 @@ fn dav_password(dir: str, store: DavStore) -> Option<str> needs { std.sys.Fs, st
         return .Some(password)
     }
     try {
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, "password"), 8192)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(dav_path(dir, if store.password_file.is_empty() { "password" } else { store.password_file }), 8192)?
         let password = bytes.to_str()?
         if !dav_clean_value(password) { return .None }
         .Some(password)
@@ -267,17 +285,24 @@ fn dav_setup(dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process
         std.sys.Stdio.eprintln("Invalid CalDAV server or username.")
         return 2
     }
-    let exists = try { std.sys.Fs.exists(dav_path(dir, "store.json"))? } catch { _ => true }
-    if exists {
-        std.sys.Stdio.eprintln("CalDAV is already configured or its storage needs repair.")
-        return 2
+    let accounts = dav_accounts(dir) ?? []
+    let present = try { std.sys.Fs.exists(dav_path(dir, "accounts.json"))? || std.sys.Fs.exists(dav_path(dir, "store.json"))? } catch { _ => return 4 }
+    if present && accounts.is_empty() {
+        std.sys.Stdio.eprintln("CalDAV account storage needs repair.")
+        return 4
+    }
+    for account in accounts {
+        if account.url == url && account.username == username {
+            std.sys.Stdio.eprintln("This CalDAV account is already configured.")
+            return 2
+        }
     }
     let .Some(password) = dav_stdin_password() else {
         std.sys.Stdio.eprintln("Provide the CalDAV password on stdin.")
         return 2
     }
     if dav_auth_config(username, password).is_none() { return 2 }
-    let store = DavStore { provider, url, username: username.clone(), calendars: [], items: [] }
+    let store = DavStore { provider, url, username: username.clone(), calendars: [], items: [], password_file: if accounts.is_empty() { "password" } else { "password-${accounts.len()}" } }
     let auth = "${username}:${password}"
     let .Some(fresh) = dav_refresh(dir, store, auth) else {
         std.sys.Stdio.eprintln("Could not discover and sync the CalDAV account. Check the server and credentials.")
@@ -285,40 +310,51 @@ fn dav_setup(dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process
     }
     fresh.secret_service = dav_secret_save(fresh, password)
     if !fresh.secret_service {
-        if !dav_put_file(dav_path(dir, "password"), password) { return 4 }
+        if !dav_put_file(dav_path(dir, fresh.password_file), password) { return 4 }
         std.sys.Stdio.eprintln("Secret Service unavailable. Credentials are stored in the private BloodCal data directory.")
     }
-    if !dav_save(dir, fresh) { return 4 }
+    accounts.push(fresh)
+    if !dav_save_accounts(dir, accounts) { return 4 }
     output("CalDAV account connected.\n")
     0
 }
 
 fn dav_cli_locked(dir: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if args.len() >= 2 && args[1] == "setup" { return dav_setup(dir, args) }
-    let .Some(store) = dav_read(dir) else {
-        std.sys.Stdio.eprintln("No CalDAV account configured.")
+    let .Some(accounts) = dav_accounts(dir) else {
+        std.sys.Stdio.eprintln("No CalDAV account configured or storage needs repair.")
         return 3
     }
     if args.len() == 2 && args[1] == "status" {
-        output("CalDAV: ${store.username} (${store.provider})\n")
-        for cal in store.calendars { output("  ${cal.name}\n") }
+        for i in 0..accounts.len() {
+            let store = accounts[i].clone()
+            output("CalDAV ${i}: ${store.username} (${store.provider}) ${store.url}\n")
+            for cal in store.calendars { output("  ${cal.name}\n") }
+        }
         return 0
     }
     if args.len() != 2 || args[1] != "sync" {
         std.sys.Stdio.eprintln("Usage: dav setup|sync|status")
         return 2
     }
-    let .Some(auth) = dav_auth(dir, store) else {
-        std.sys.Stdio.eprintln("Could not read CalDAV credentials.")
-        return 4
+    let result = 0u8
+    for i in 0..accounts.len() {
+        let store = accounts[i].clone()
+        let .Some(auth) = dav_auth(dir, store) else {
+            std.sys.Stdio.eprintln("Could not read CalDAV credentials for ${store.username}.")
+            result = 4u8
+            continue
+        }
+        let .Some(fresh) = dav_refresh(dir, store, auth) else {
+            std.sys.Stdio.eprintln("CalDAV sync failed for ${store.username}. The previous cache was kept.")
+            result = 4u8
+            continue
+        }
+        accounts[i] = fresh
+        if !dav_save_accounts(dir, accounts) { return 4 }
     }
-    let .Some(fresh) = dav_refresh(dir, store, auth) else {
-        std.sys.Stdio.eprintln("CalDAV sync failed. The previous cache was kept.")
-        return 4
-    }
-    if !dav_save(dir, fresh) { return 4 }
-    output("CalDAV calendars refreshed.\n")
-    0
+    if result == 0 { output("CalDAV calendars refreshed.\n") }
+    result
 }
 
 pub fn dav_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {

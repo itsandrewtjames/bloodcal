@@ -2,7 +2,14 @@ namespace bloodcal
 
 @derive(std.Json)
 struct GoogleStore {
-    client_id: str = "", client_secret: str = "", keyring: bool = false, accounts: Vec<GoogleAccount> = []
+    client_id: str = "", client_secret: str = "", keyring: bool = false, accounts: Vec<GoogleAccount> = [],
+    changes: Vec<GoogleChange> = []
+}
+
+@derive(std.Json)
+pub struct GoogleChange {
+    id: str, kind: str, title: str, before: str, after: str,
+    email: str, calendar_id: str, event_id: str, guest: str = "", dismissed: bool = false
 }
 
 @derive(std.Json)
@@ -20,8 +27,15 @@ struct GoogleAccount {
 @derive(std.Json)
 struct GoogleCalendar {
     id: str, summary: str, accessRole: str, backgroundColor: Option<str> = .None,
-    selected: bool = true, primary: bool = false, events: Vec<GoogleEvent> = []
+    selected: bool = true, primary: bool = false, events: Vec<GoogleEvent> = [],
+    defaultReminders: Vec<GoogleReminder> = []
 }
+
+@derive(std.Json)
+struct GoogleReminder { method: str, minutes: i64 }
+
+@derive(std.Json)
+struct GoogleReminders { useDefault: bool = false, overrides: Vec<GoogleReminder> = [] }
 
 @derive(std.Json)
 struct GoogleTime {
@@ -39,7 +53,8 @@ struct GoogleEvent {
     location: Option<str> = .None, start: Option<GoogleTime> = .None,
     end: Option<GoogleTime> = .None, etag: Option<str> = .None,
     status: Option<str> = .None, attendees: Vec<GoogleGuest> = [], organizer: Option<GoogleGuest> = .None,
-    hangoutLink: Option<str> = .None, recurringEventId: Option<str> = .None
+    hangoutLink: Option<str> = .None, recurringEventId: Option<str> = .None,
+    reminders: Option<GoogleReminders> = .None
 }
 
 @derive(std.Json)
@@ -242,6 +257,16 @@ fn google_refresh(store: GoogleStore, account: GoogleAccount) -> Option<GoogleAc
     .Some(updated)
 }
 
+fn google_reminder(row: GoogleEvent, cal: GoogleCalendar) -> str {
+    let .Some(reminders) = row.reminders else { return "" }
+    let entries = if reminders.useDefault { cal.defaultReminders.clone() } else { reminders.overrides.clone() }
+    let first = 10081i64
+    for item in entries {
+        if item.method == "popup" && item.minutes >= 0 && item.minutes <= 10080 && item.minutes < first { first = item.minutes }
+    }
+    if first > 10080 { "" } else { "${first}" }
+}
+
 fn google_event_view(row: GoogleEvent, cal: GoogleCalendar, email: str) -> Option<Event> {
     if (row.status ?? "") == "cancelled" { return .None }
     let .Some(start) = row.start else { return .None }
@@ -283,12 +308,12 @@ fn google_event_view(row: GoogleEvent, cal: GoogleCalendar, email: str) -> Optio
     .Some(Event {
         date: date, title: row.summary.clone() ?? "(No title)", time: if all_day { "" } else { google_slice(day, 11, 16) ?? "" },
         end_time: google_slice(endstr, 11, 16) ?? "", end_date: last_date, all_day: all_day,
-        calendar: cal.summary.clone(), color: cal.backgroundColor.clone() ?? "",
+        calendar_key: "google:${google_escape(email)}:${google_escape(cal.id)}", calendar: cal.summary.clone(), color: cal.backgroundColor.clone() ?? "",
         id: "google:${google_escape(email)}:${google_escape(cal.id)}:${google_escape(row.id)}:${google_escape(row.etag ?? "")}",
         location: row.location.clone() ?? "", notes: description, guests: std.text.join(attendees, ", "),
         repeat: if row.recurringEventId.is_some() { "repeating" } else { "" },
         remote: true, can_edit: role && !(row.etag ?? "").is_empty(), read_only: !role || (row.etag ?? "").is_empty(), can_reply: reply && !(row.etag ?? "").is_empty(), pending_reply: pending && !(row.etag ?? "").is_empty(),
-        meeting: row.hangoutLink.clone() ?? ""
+        meeting: row.hangoutLink.clone() ?? "", reminder: google_reminder(row, cal)
     })
 }
 
@@ -357,6 +382,111 @@ fn google_query(url: str, key: str) -> Option<str> {
     .None
 }
 
+fn google_when(t: Option<GoogleTime>) -> str {
+    let .Some(time) = t else { return "" }
+    if time.date is .Some(date) { return date.clone() }
+    let raw = time.dateTime ?? ""
+    let date = google_slice(raw, 0, 10) ?? ""
+    let clock = google_slice(raw, 11, 16) ?? ""
+    if clock.is_empty() { date } else { "${date} ${clock}" }
+}
+
+fn google_slot(row: GoogleEvent) -> str {
+    "${google_when(row.start)} – ${google_when(row.end)}"
+}
+
+fn google_other_invitation(row: GoogleEvent, email: str, calendar: str) -> bool {
+    let .Some(owner) = row.organizer else { return false }
+    if owner.r#self || owner.email == email || owner.email == calendar { return false }
+    for guest in row.attendees { if guest.r#self || guest.email == email { return true } }
+    false
+}
+
+fn google_add_change(changes: Vec<GoogleChange>, kind: str, old: GoogleEvent, current: GoogleEvent, email: str, calendar: str, guest: str) -> Vec<GoogleChange> {
+    let result = Vec.new<GoogleChange>()
+    let original = google_slot(old)
+    for change in changes {
+        let same = change.email == email && change.calendar_id == calendar && change.event_id == old.id && change.guest == guest
+        if same && !change.dismissed && kind != "guest-declined" {
+            if change.kind == "moved" { original = change.before.clone() }
+            result.push(GoogleChange { dismissed: true, ..change.clone() })
+        } else { result.push(change.clone()) }
+    }
+    let after = if kind == "cancelled" { "" } else { google_slot(current) }
+    let title = current.summary ?? (old.summary ?? "(No title)")
+    result.push(GoogleChange {
+        id: "${result.len()}", kind: kind.clone(), title: title.clone(), before: original.clone(), after: after.clone(),
+        email: email.clone(), calendar_id: calendar.clone(), event_id: old.id.clone(), guest: guest.clone(),
+        dismissed: kind == "moved" && original == after
+    })
+    result
+}
+
+fn google_collect_changes(previous: Vec<GoogleAccount>, updated: Vec<GoogleAccount>, history: Vec<GoogleChange>) -> Vec<GoogleChange> {
+    let changes = history.clone()
+    for account in updated {
+        let prior: Option<GoogleAccount> = .None
+        for candidate in previous { if candidate.email == account.email { prior = .Some(candidate.clone()); break } }
+        let .Some(old_account) = prior else { continue }
+        for cal in account.calendars {
+            let old_cal: Option<GoogleCalendar> = .None
+            for candidate in old_account.calendars { if candidate.id == cal.id { old_cal = .Some(candidate.clone()); break } }
+            let .Some(before_cal) = old_cal else { continue }
+            let old_events = Map.new<str, GoogleEvent>()
+            for row in before_cal.events { old_events.insert(row.id.clone(), row.clone()) }
+            for row in cal.events {
+                let .Some(old) = old_events.lookup(row.id.clone()) else { continue }
+                if (old.status ?? "") == "cancelled" { continue }
+                if google_other_invitation(old, account.email, cal.id) {
+                    if (row.status ?? "") == "cancelled" {
+                        changes = google_add_change(changes, "cancelled", old, row, account.email, cal.id, "")
+                    } else if google_slot(old) != google_slot(row) {
+                        changes = google_add_change(changes, "moved", old, row, account.email, cal.id, "")
+                    }
+                } else if old.organizer is .Some(owner) {
+                    if owner.r#self || owner.email == account.email || owner.email == cal.id {
+                        for guest in row.attendees {
+                            if (guest.responseStatus ?? "") != "declined" || guest.r#self { continue }
+                            let was_declined = false
+                            for prior_guest in old.attendees {
+                                if prior_guest.email == guest.email && (prior_guest.responseStatus ?? "") == "declined" { was_declined = true }
+                            }
+                            if !was_declined {
+                                changes = google_add_change(changes, "guest-declined", old, row, account.email, cal.id, guest.email.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changes
+}
+
+pub fn google_changes() -> Vec<GoogleChange> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return [] }
+    let .Some(store) = google_load(dir) else { return [] }
+    let changes = Vec.new<GoogleChange>()
+    for change in store.changes { if !change.dismissed { changes.push(change.clone()) } }
+    changes
+}
+
+pub fn google_dismiss_change(id: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(dir) = data_dir() else { return false }
+    let .Some(fd) = google_lock(dir) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(store) = google_auth_load(dir) else { return false }
+    let changes = Vec.new<GoogleChange>()
+    let found = false
+    for change in store.changes {
+        if change.id == id {
+            found = true
+            changes.push(GoogleChange { dismissed: true, ..change.clone() })
+        } else { changes.push(change.clone()) }
+    }
+    found && google_store(dir, GoogleStore { changes: changes, ..store.clone() })
+}
+
 fn google_sync_account(account: GoogleAccount) -> Option<GoogleAccount> needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
     let display_zone = google_zone() ?? ""
     let calendars = Vec.new<GoogleCalendar>()
@@ -381,7 +511,7 @@ fn google_sync_account(account: GoogleAccount) -> Option<GoogleAccount> needs { 
             loop {
                 if event_pages >= 100 { return .None }
                 event_pages += 1
-                let event_url = "https://www.googleapis.com/calendar/v3/calendars/${google_escape(cal.id)}/events?singleEvents=true&showDeleted=false&maxResults=2500&timeMin=${from}T00%3A00%3A00Z&timeMax=${until}T00%3A00%3A00Z"
+                let event_url = "https://www.googleapis.com/calendar/v3/calendars/${google_escape(cal.id)}/events?singleEvents=true&showDeleted=true&maxResults=2500&timeMin=${from}T00%3A00%3A00Z&timeMax=${until}T00%3A00%3A00Z"
                 if !display_zone.is_empty() { event_url.push("&timeZone=${google_escape(display_zone)}") }
                 if !event_page.is_empty() { event_url.push("&pageToken=${google_escape(event_page)}") }
                 let .Some(event_raw) = google_http("GET", event_url, account.access_token, "", "", false) else { return .None }
@@ -408,7 +538,77 @@ fn google_sync(dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Proces
         let .Some(updated) = google_sync_account(active) else { return false }
         accounts.push(updated)
     }
-    google_store(dir, GoogleStore { accounts: accounts, ..store.clone() })
+    let changes = google_collect_changes(store.accounts, accounts, store.changes)
+    let saved = google_store(dir, GoogleStore { accounts: accounts, changes: changes, ..store.clone() })
+    if saved { check_google_notifications() }
+    saved
+}
+
+@derive(std.Json)
+struct GoogleNoticeLog { keys: Vec<str> = [] }
+
+fn google_notice_load(path: str) -> Option<GoogleNoticeLog> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .Some(GoogleNoticeLog {}) }
+        .Some(std.json.decode<GoogleNoticeLog>(std.sys.Fs.read_text(path)?)?)
+    } catch { _ => .None }
+}
+
+fn google_notice_save(path: str, log: GoogleNoticeLog) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(log)))?; true } catch { _ => false }
+}
+
+fn google_notice_send(path: str, log: GoogleNoticeLog, key: str, title: str, detail: str) -> GoogleNoticeLog needs { std.sys.Fs, std.sys.Process } {
+    if log.keys.contains(key) { return log.clone() }
+    let updated = log.clone()
+    updated.keys.push(key.clone())
+    if !google_notice_save(path, updated) { return log.clone() }
+    let cmd = std.sys.command("notify-send")
+    for arg in ["--", title.clone(), detail.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 2000000000u64)
+    let sent = try { let result = std.sys.Process.run(cmd)?; !result.timed_out && (result.status is .Code { code: 0 }) } catch { _ => false }
+    if !sent {
+        let kept = Vec.new<str>()
+        for existing in updated.keys { if existing != key { kept.push(existing.clone()) } }
+        updated.keys = kept
+        let _ = google_notice_save(path, updated)
+    }
+    updated
+}
+
+fn check_google_notifications() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let .Some(dir) = data_dir() else { return }
+    let .Some(store) = google_load(dir) else { return }
+    if store.accounts.is_empty() { return }
+    let fd = try { std.sys.Fs.open(std.path.join(google_dir(dir), "notices.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    if !locked { return }
+    let path = std.path.join(google_dir(dir), "notices.json")
+    let .Some(log) = google_notice_load(path) else { return }
+    let today = std.time.days_from_civil(bloodcal.calendar.today())
+    for account in store.accounts {
+        for cal in account.calendars {
+            if !cal.selected { continue }
+            for row in cal.events {
+                let .Some(event) = google_event_view(row, cal, account.email) else { continue }
+                if !event.pending_reply || std.time.days_from_civil(event.date) < today { continue }
+                let key = "invite:${google_escape(account.email)}:${google_escape(cal.id)}:${google_escape(row.id)}"
+                log = google_notice_send(path, log, key, "Invitation · ${event.title}", google_slot(row))
+            }
+        }
+    }
+    for change in store.changes {
+        if change.dismissed { continue }
+        let label = match change.kind {
+            "moved" => "Meeting rescheduled", "cancelled" => "Meeting cancelled",
+            "guest-declined" => "Guest declined", _ => "Meeting update"
+        }
+        let detail = if change.kind == "moved" { "${change.before} → ${change.after}" }
+            else if change.kind == "guest-declined" { "${change.guest} · ${change.title}" }
+            else { change.before }
+        log = google_notice_send(path, log, "change:${change.id}", "${label} · ${change.title}", detail)
+    }
 }
 
 fn google_ident(id: str) -> Option<Vec<str>> {
@@ -565,6 +765,18 @@ fn google_payload(e: Event, include_guests: bool, create: bool, zone: str) -> Op
     .Some(body)
 }
 
+fn google_payload_reminder(body: str, lead: str) -> Option<str> {
+    if body.is_empty() || !body.ends_with("}") { return .None }
+    let overrides = "[]"
+    if !lead.is_empty() {
+        let minutes = try { std.num.parse_u64(lead)? } catch { _ => return .None }
+        if minutes > 10080 { return .None }
+        overrides = "[{\"method\":\"popup\",\"minutes\":${minutes}}]"
+    }
+    let prefix = google_slice(body, 0, body.len()-1) ?? ""
+    .Some("${prefix},\"reminders\":{\"useDefault\":false,\"overrides\":${overrides}}}")
+}
+
 fn google_write_locked(action: str, e: Event) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let .Some(dir) = data_dir() else { return false }
     let .Some(store) = google_auth_load(dir) else { return false }
@@ -588,17 +800,19 @@ fn google_write_locked(action: str, e: Event) -> bool needs { std.sys.Fs, std.sy
             let url = "https://www.googleapis.com/calendar/v3/calendars/${google_escape(cal.id)}/events"
             let method = "POST"
             let body = ""
+            let update_reminder = false
             let etag = ""
             if action == "create" {
                 if cal.accessRole != "owner" && cal.accessRole != "writer" { return false }
                 body = google_payload(e, true, true, google_zone() ?? "") ?? ""
                 if body.is_empty() { return false }
+                update_reminder = !e.reminder.is_empty()
             } else {
                 let .Some(parts) = identity else { return false }
                 let row: Option<GoogleEvent> = .None
                 for item in cal.events { if item.id == parts[2] { row = .Some(item.clone()); break } }
                 let .Some(current) = row else { return false }
-                etag = current.etag ?? ""
+                etag = (current.etag ?? "").clone()
                 if etag.is_empty() || etag != parts[3] { return false }
                 url.push("/${google_escape(parts[2])}")
                 if action == "yes" || action == "no" || action == "maybe" {
@@ -623,8 +837,13 @@ fn google_write_locked(action: str, e: Event) -> bool needs { std.sys.Fs, std.sy
                         let changed = std.text.join(previous, ", ") != e.guests
                         body = google_payload(e, changed, false, google_zone() ?? "") ?? ""
                         if body.is_empty() { return false }
+                        update_reminder = google_reminder(current, cal) != e.reminder
                     } else { return false }
                 }
+            }
+            if update_reminder {
+                body = google_payload_reminder(body, e.reminder) ?? ""
+                if body.is_empty() { return false }
             }
             let notify = e.notify_guests || action == "yes" || action == "no" || action == "maybe"
             url.push(if notify { "?sendUpdates=all" } else { "?sendUpdates=none" })
@@ -878,6 +1097,65 @@ test "Google IDs and OAuth queries reject malformed input" {
     assert google_ident("google:abc").is_none()
     assert (google_query("http://127.0.0.1:1234/?code=a%2Fb&state=123", "code") ?? "") == "a/b"
     assert !google_safe_token("bad\r\nHeader: injected")
+}
+
+test "Invitation changes survive sync and a move back clears the notice" {
+    let owner = GoogleGuest { email: "host@example.com" }
+    let guest = GoogleGuest { email: "me@example.com", r#self: true, responseStatus: .Some("accepted") }
+    let first = GoogleEvent {
+        id: "meeting", summary: .Some("Review"), organizer: .Some(owner),
+        start: .Some(GoogleTime { date: .Some("2026-12-22") }),
+        end: .Some(GoogleTime { date: .Some("2026-12-23") }), attendees: [guest]
+    }
+    let moved = GoogleEvent {
+        start: .Some(GoogleTime { date: .Some("2026-12-24") }),
+        end: .Some(GoogleTime { date: .Some("2026-12-25") }), ..first.clone()
+    }
+    let cal = GoogleCalendar { id: "me@example.com", summary: "Work", accessRole: "owner", events: [first.clone()] }
+    let account = GoogleAccount { email: "me@example.com", access_token: "", refresh_token: "", expires_at: 0, calendars: [cal.clone()] }
+    let next = GoogleAccount { calendars: [GoogleCalendar { events: [moved.clone()], ..cal.clone() }], ..account.clone() }
+    let changes = google_collect_changes([account.clone()], [next.clone()], [])
+    assert changes.len() == 1
+    assert changes[0].kind == "moved" && !changes[0].dismissed
+    let repeated = google_collect_changes([next.clone()], [next.clone()], changes.clone())
+    assert repeated.len() == 1 && !repeated[0].dismissed
+    let returned = google_collect_changes([next.clone()], [account.clone()], repeated)
+    assert returned.len() == 2 && returned[0].dismissed && returned[1].dismissed
+    let cancelled = GoogleEvent { status: .Some("cancelled"), ..moved.clone() }
+    let gone = GoogleAccount { calendars: [GoogleCalendar { events: [cancelled], ..cal.clone() }], ..account.clone() }
+    let notices = google_collect_changes([next], [gone.clone()], changes)
+    assert notices.len() == 2 && notices[0].dismissed && notices[1].kind == "cancelled"
+    let again = google_collect_changes([gone.clone()], [gone], notices)
+    assert again.len() == 2 && !again[1].dismissed
+}
+
+test "A guest declining an owned meeting creates one persistent notice" {
+    let host = GoogleGuest { email: "me@example.com", r#self: true }
+    let guest = GoogleGuest { email: "guest@example.com", responseStatus: .Some("accepted") }
+    let first = GoogleEvent { id: "owned", organizer: .Some(host), attendees: [guest] }
+    let declined = GoogleEvent { attendees: [GoogleGuest { email: "guest@example.com", responseStatus: .Some("declined") }], ..first.clone() }
+    let cal = GoogleCalendar { id: "me@example.com", summary: "Work", accessRole: "owner", events: [first] }
+    let account = GoogleAccount { email: "me@example.com", access_token: "", refresh_token: "", expires_at: 0, calendars: [cal.clone()] }
+    let next = GoogleAccount { calendars: [GoogleCalendar { events: [declined], ..cal }], ..account.clone() }
+    let changes = google_collect_changes([account], [next.clone()], [])
+    assert changes.len() == 1 && changes[0].kind == "guest-declined"
+    assert changes[0].guest == "guest@example.com"
+    let dismissed = GoogleChange { dismissed: true, ..changes[0].clone() }
+    let repeated = google_collect_changes([next.clone()], [next], [dismissed])
+    assert repeated.len() == 1 && repeated[0].dismissed
+}
+
+test "Google popup reminders respect calendar defaults and event overrides" {
+    let cal = GoogleCalendar {
+        id: "work", summary: "Work", accessRole: "owner",
+        defaultReminders: [GoogleReminder { method: "email", minutes: 5 }, GoogleReminder { method: "popup", minutes: 30 }]
+    }
+    let event = GoogleEvent { id: "meeting", reminders: .Some(GoogleReminders { useDefault: true }) }
+    assert google_reminder(event, cal) == "30"
+    let override = GoogleEvent { reminders: .Some(GoogleReminders { overrides: [GoogleReminder { method: "popup", minutes: 10 }] }), ..event }
+    assert google_reminder(override, cal) == "10"
+    assert (google_payload_reminder("{}", "15") ?? "").contains("\"minutes\":15")
+    assert (google_payload_reminder("{}", "") ?? "").contains("\"overrides\":[]")
 }
 
 test "Google invitation payload uses exclusive dates and includes guests" {

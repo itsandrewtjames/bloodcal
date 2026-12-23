@@ -128,11 +128,14 @@ fn cli_row(e: Event) -> CliRow needs { std.sys.Clock } {
     }
 }
 
-fn cli_task(e: Event) -> CliTask {
+fn cli_task(e: Event) -> CliTask needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     CliTask { id: e.local_id, sourceId: e.id.clone(), summary: e.title.clone(), notes: e.notes.clone(),
-        due: std.time.format_date(e.date), completed: e.done,
+        due: if e.undated || (e.remote && day_no(e.date) == 0) { "" } else { std.time.format_date(e.date) }, completed: e.done,
         status: if e.done { "completed" } else { "needs-action" },
-        list: if e.calendar.is_empty() { "Local tasks" } else { e.calendar.clone() }, listId: if e.remote { e.calendar.clone() } else { "local" }, canWrite: !e.read_only && (!e.remote || e.can_edit), repeats: !e.repeat.is_empty() }
+        list: if e.remote { e.calendar.clone() } else {
+            let item = find_task_list(load_task_lists(), task_list_id(e)) ?? default_task_list()
+            item.name.clone()
+        }, listId: if e.remote { e.calendar.clone() } else { task_list_id(e) }, canWrite: !e.read_only && (!e.remote || e.can_edit), repeats: !e.repeat.is_empty() }
 }
 
 fn cli_event_rows(events: Vec<Event>) -> Vec<CliRow> needs { std.sys.Clock } {
@@ -141,7 +144,7 @@ fn cli_event_rows(events: Vec<Event>) -> Vec<CliRow> needs { std.sys.Clock } {
     rows
 }
 
-fn cli_task_rows(events: Vec<Event>, all: bool) -> Vec<CliTask> {
+fn cli_task_rows(events: Vec<Event>, all: bool) -> Vec<CliTask> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let rows = Vec.new<CliTask>()
     for e in events { if e.task && (all || !e.done) { rows.push(cli_task(e)) } }
     rows
@@ -157,7 +160,7 @@ fn cli_lower(s: str) -> str {
 }
 
 fn cli_help() -> str {
-    "BloodCal commands\n  agenda [--days N]\n  events list --from YYYY-MM-DD --to YYYY-MM-DD\n  events show ID\n  events create --title T --date D (--start HH:MM --end HH:MM | --all-day) [--location L] [--description N] [--end-date D] [--repeat daily|weekdays|weekly|monthly|yearly] [--every N] [--days MO,WE] [--count N] [--until D] [--reminder MIN]\n  events update ID [--title T] [--date D] [--start HH:MM] [--end HH:MM] [--location L] [--description N] [--scope this|following|all] [--occurrence MS]\n  events delete ID [--scope this|following|all] [--occurrence MS]\n  search QUERY\n  tasks [--all] | tasks lists | tasks add TITLE [--due D] [--at HH:MM] | tasks done ID | tasks reopen ID | tasks edit ID [--title T] [--due D] [--at HH:MM] [--notes N]\n  calendars | doctor | cli-help\n  google setup CLIENT.json | google login | google sync | google accounts\n  dav setup caldav HTTPS_URL USER | dav setup icloud USER | dav sync | dav status\n  events respond SOURCE_ID yes|no|maybe\n  widget upcoming | tray | weather [LATITUDE LONGITUDE] | remind\n  import FILE.ics | export\n  subscribe NAME HTTPS_URL | unsubscribe NAME | subscriptions | sync\n  Append --json for machine-readable output. IDs are permanent within the local calendar.\n"
+    "BloodCal commands\n  agenda [--days N]\n  events list --from YYYY-MM-DD --to YYYY-MM-DD\n  events show ID\n  events create --title T --date D (--start HH:MM --end HH:MM | --all-day) [--zone IANA] [--location L] [--description N] [--end-date D] [--repeat daily|weekdays|weekly|monthly|yearly] [--every N] [--days MO,WE] [--count N] [--until D] [--reminder MIN]\n  events update ID [--title T] [--date D] [--start HH:MM] [--end HH:MM] [--location L] [--description N] [--scope this|following|all] [--occurrence MS]\n  events delete ID [--scope this|following|all] [--occurrence MS]\n  search QUERY\n  tasks [--all] [--list ID] | tasks lists | tasks list-create NAME | tasks list-delete ID | tasks add TITLE [--list ID] [--due D] [--at HH:MM] [--repeat R] [--every N] [--days MO,WE] [--count N] [--until D] | tasks done ID | tasks reopen ID | tasks edit ID [--title T] [--due D] [--at HH:MM] [--notes N]\n  calendars | doctor | cli-help\n  google setup CLIENT.json | google login | google sync | google accounts\n  dav setup caldav HTTPS_URL USER | dav setup icloud USER | dav sync | dav status\n  events respond SOURCE_ID yes|no|maybe\n  outbox [remove ID | respond SOURCE_ID yes|no|maybe] | snooze local:ID MINUTES\n  widget upcoming | tray | weather [LATITUDE LONGITUDE] | remind\n  import FILE.ics | export | migrate omacal ABSOLUTE_DATABASE_PATH\n  subscribe NAME HTTPS_URL | unsubscribe NAME | subscriptions | sync\n  Append --json for machine-readable output. IDs are permanent within the local calendar.\n"
 }
 
 fn cli_valid_event(e: Event) -> bool {
@@ -257,7 +260,7 @@ fn cli_events(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.s
         return cli_ok(cli_row(e), j)
     }
     if verb == "create" {
-        if a.words.len() != 2 || !cli_allowed(a, ["--title", "--date", "--start", "--end", "--all-day", "--location", "--description", "--end-date", "--count", "--every", "--days", "--repeat", "--until", "--reminder", "--calendar"]) {
+        if a.words.len() != 2 || !cli_allowed(a, ["--title", "--date", "--start", "--end", "--all-day", "--location", "--description", "--end-date", "--count", "--every", "--days", "--repeat", "--until", "--reminder", "--calendar", "--zone"]) {
             return cli_fail(j, "usage", "Unsupported event create argument. See cli-help.", 2)
         }
         let .Some(d) = cli_date(cli_get(a, "--date")) else { return cli_fail(j, "usage", "A valid --date is required.", 2) }
@@ -269,13 +272,14 @@ fn cli_events(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.s
         if remote {
             let found = false
             for dest in destinations() { if dest.id == cal { found = true; break } }
-            if !found || cli_has(a, "--reminder") { return cli_fail(j, "usage", "Choose a writable calendar ID and omit local reminders.", 2) }
+            if !found { return cli_fail(j, "usage", "Choose a writable calendar ID.", 2) }
         }
         let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
         let e = Event { local_id: new_id, date: d, title: cli_get(a, "--title"), time: if all { "00:00" } else { cli_get(a, "--start") },
             end_time: cli_get(a, "--end"), all_day: all, calendar: "Local",
             source: rows.len() }
-        let .Some(changed) = cli_change_fields(e, a) else { return cli_fail(j, "usage", "Invalid event fields.", 2) }
+        let .Some(input) = cli_change_fields(e, a) else { return cli_fail(j, "usage", "Invalid event fields.", 2) }
+        let .Some(changed) = localize_event(input, cli_get(a, "--zone")) else { return cli_fail(j, "usage", "Invalid zone or time. Use --zone for a single timed event.", 2) }
         if remote { return provider_result(provider_save("create", changed, cal), j) }
         let result = cli_row(changed)
         let updated = rows.clone()
@@ -330,20 +334,33 @@ fn cli_events(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.s
 fn cli_tasks(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let j = a.json
     if a.words.len() == 1 {
-        if !cli_allowed(a, ["--all"]) { return cli_fail(j, "usage", "Use tasks [--all].", 2) }
-        return cli_ok(cli_task_rows(rows, cli_has(a, "--all")), j)
+        if !cli_allowed(a, ["--all", "--list"]) { return cli_fail(j, "usage", "Use tasks [--all] [--list ID].", 2) }
+        let selected = cli_get(a, "--list")
+        let filtered = Vec.new<Event>()
+        for e in rows {
+            if selected.is_empty() || (e.remote && e.calendar == selected) || (!e.remote && task_list_id(e) == selected) { filtered.push(e.clone()) }
+        }
+        return cli_ok(cli_task_rows(filtered, cli_has(a, "--all")), j)
     }
     let verb = a.words[1]
     if verb == "lists" && a.words.len() == 2 && cli_allowed(a, []) {
         let lists = Vec.new<CliCalendar>()
-        lists.push(CliCalendar { id: "local", name: "Local tasks", supports_events: false })
+        for item in load_task_lists() { lists.push(CliCalendar { id: item.id.clone(), name: item.name.clone(), supports_events: false }) }
         for dest in dav_task_destinations() { lists.push(CliCalendar { id: dest.id.clone(), name: dest.summary.clone(), supports_events: false }) }
         return cli_ok(lists, j)
     }
+    if verb == "list-create" && a.words.len() == 3 && cli_allowed(a, []) {
+        let .Some(item) = create_task_list(a.words[2]) else { return cli_fail(j, "usage", "List name must be unique and storage must be writable.", 2) }
+        return cli_ok(item, j)
+    }
+    if verb == "list-delete" && a.words.len() == 3 && cli_allowed(a, []) {
+        if !delete_task_list(a.words[2]) { return cli_fail(j, "usage", "Could not delete this local list.", 2) }
+        return cli_ok(true, j)
+    }
     if verb == "add" {
-        if a.words.len() != 3 || !cli_allowed(a, ["--due", "--at", "--list", "--notes"]) { return cli_fail(j, "usage", "Use tasks add TITLE [--due D] [--at HH:MM] [--notes N].", 2) }
+        if a.words.len() != 3 || !cli_allowed(a, ["--due", "--at", "--list", "--notes", "--repeat", "--every", "--days", "--count", "--until"]) { return cli_fail(j, "usage", "Use tasks add TITLE [--due D] [--at HH:MM] [--notes N].", 2) }
         let target = cli_get(a, "--list")
-        let remote = !target.is_empty() && target != "local" && target != "Local tasks"
+        let remote = !target.is_empty() && find_task_list(load_task_lists(), target).is_none()
         if remote {
             let found = false
             for dest in dav_task_destinations() { if dest.id == target { found = true; break } }
@@ -352,41 +369,59 @@ fn cli_tasks(a: CliArgs, rows: Vec<Event>) -> u8 needs { std.sys.Process, std.sy
         let d = if cli_has(a, "--due") {
             let .Some(date) = cli_date(cli_get(a, "--due")) else { return cli_fail(j, "usage", "Invalid due date.", 2) }
             date
-        } else { bloodcal.calendar.today() }
+        } else { std.time.Date { year: 1970, month: 1, day: 1 } }
         let at = cli_get(a, "--at")
-        if a.words[2].trim().is_empty() || (!at.is_empty() && !valid_time(at)) { return cli_fail(j, "usage", "Invalid title or time.", 2) }
+        if a.words[2].trim().is_empty() || (!at.is_empty() && (!valid_time(at) || !cli_has(a, "--due"))) { return cli_fail(j, "usage", "Invalid title or time.", 2) }
         let .Some(new_id) = next_local_id() else { return cli_fail(j, "storage", "Could not allocate a local ID.", 4) }
         let e = Event { local_id: new_id, date: d, title: a.words[2].clone(), time: if at.is_empty() { "00:00" } else { at.clone() },
-            all_day: at.is_empty(), task: true, notes: cli_get(a, "--notes"), source: rows.len() }
-        if remote { return provider_result(provider_save("create", e, target), j) }
+            all_day: at.is_empty(), task: true, undated: !cli_has(a, "--due"),
+            task_list: if remote || target == "local" || target == "Local tasks" { "" } else { target.clone() }, notes: cli_get(a, "--notes"), source: rows.len() }
+        let repeating = cli_has(a, "--repeat") || cli_has(a, "--every") || cli_has(a, "--days") || cli_has(a, "--count") || cli_has(a, "--until")
+        if repeating && (remote || e.undated) { return cli_fail(j, "usage", "Repeating tasks need a local list and due date.", 2) }
+        let .Some(item) = cli_change_fields(e, a) else { return cli_fail(j, "usage", "Invalid task recurrence.", 2) }
+        if remote { return provider_result(provider_save("create", item, target), j) }
         let updated = rows.clone()
-        updated.push(e.clone())
+        updated.push(item.clone())
         if !commit_local(rows, updated) { return cli_fail(j, "conflict", "Could not save. Reload and try again.", 6) }
-        return cli_ok(cli_task(e), j)
+        return cli_ok(cli_task(item), j)
     }
     if verb == "done" || verb == "reopen" || verb == "edit" {
-        let valid = if verb == "edit" { cli_allowed(a, ["--title", "--due", "--at", "--notes"]) } else { cli_allowed(a, []) }
+        let valid = if verb == "edit" { cli_allowed(a, ["--title", "--due", "--at", "--notes", "--list"]) } else { cli_allowed(a, []) }
         if a.words.len() != 3 || !valid { return cli_fail(j, "usage", "Use tasks done|reopen ID or tasks edit ID [--title T] [--due D] [--at HH:MM] [--notes N].", 2) }
         let id = cli_id(a.words[2])
         let .Some(e) = cli_find(rows, id, true) else { return cli_fail(j, "not_found", "Task not found.", 4) }
-        if !e.repeat.is_empty() { return cli_fail(j, "usage", "Use the GUI occurrence picker to change a repeating task.", 2) }
+        if !e.repeat.is_empty() && verb == "edit" { return cli_fail(j, "usage", "Use the GUI occurrence picker to change a repeating task.", 2) }
         let changed = e.clone()
         if verb == "done" { changed.done = true }
         if verb == "reopen" { changed.done = false }
         if cli_has(a, "--title") { changed.title = cli_get(a, "--title") }
         if cli_has(a, "--notes") { changed.notes = cli_get(a, "--notes") }
         if cli_has(a, "--due") {
-            let .Some(d) = cli_date(cli_get(a, "--due")) else { return cli_fail(j, "usage", "Invalid due date.", 2) }
-            changed.date = d
+            let due = cli_get(a, "--due")
+            if due == "none" {
+                changed.date = std.time.Date { year: 1970, month: 1, day: 1 }
+                changed.undated = true
+                changed.all_day = true
+                changed.time = "00:00"
+            } else {
+                let .Some(d) = cli_date(due) else { return cli_fail(j, "usage", "Invalid due date.", 2) }
+                changed.date = d
+                changed.undated = false
+            }
+        }
+        if cli_has(a, "--list") {
+            let .Some(item) = find_task_list(load_task_lists(), cli_get(a, "--list")) else { return cli_fail(j, "usage", "Choose a local task list ID.", 2) }
+            changed.task_list = if item.id == "local" { "" } else { item.id.clone() }
         }
         if cli_has(a, "--at") {
             let at = cli_get(a, "--at")
-            if !valid_time(at) { return cli_fail(j, "usage", "Invalid time.", 2) }
+            if changed.undated || !valid_time(at) { return cli_fail(j, "usage", "Invalid time.", 2) }
             changed.time = at
             changed.all_day = false
         }
         if changed.title.trim().is_empty() { return cli_fail(j, "usage", "Title is required.", 2) }
-        let updated = apply_edit(rows, e.source, e.date, false, .Some(changed.clone()))
+        let updated = if verb == "done" { complete_local_task(rows, e) }
+            else { apply_edit(rows, e.source, e.date, false, .Some(changed.clone())) }
         if !commit_local(rows, updated) { return cli_fail(j, "conflict", "Could not save. Reload and try again.", 6) }
         return cli_ok(cli_task(changed), j)
     }

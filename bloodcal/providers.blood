@@ -58,7 +58,7 @@ fn remote_command(a: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Std
         } else if action == "delete" && a.words.len() == 3 && cli_allowed(a, []) {
             ok = provider_save("delete", item, "")
         } else if action == "update" && a.words.len() == 3 && !a.flags.is_empty() &&
-                cli_allowed(a, ["--title","--location","--description","--date","--end-date","--start","--end"]) {
+                cli_allowed(a, ["--title","--location","--description","--date","--end-date","--start","--end","--reminder"]) {
             let .Some(updated) = cli_change_fields(item, a) else { return cli_fail(j, "usage", "Invalid event update.", 2) }
             ok = provider_save("update", updated, "")
         } else { return cli_fail(j, "usage", "Unsupported event operation.", 2) }

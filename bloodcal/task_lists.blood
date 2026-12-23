@@ -1,0 +1,106 @@
+namespace bloodcal
+
+@derive(std.Json)
+pub struct TaskList { id: str, name: str }
+
+fn default_task_list() -> TaskList { TaskList { id: "local", name: "Local tasks" } }
+
+fn task_list_id(e: Event) -> str {
+    if e.task_list.is_empty() { "local" } else { e.task_list.clone() }
+}
+
+fn find_task_list(lists: Vec<TaskList>, id: str) -> Option<TaskList> {
+    if id == "local" || id == "Local tasks" { return .Some(default_task_list()) }
+    for item in lists { if item.id == id { return .Some(item.clone()) } }
+    .None
+}
+
+fn task_storage_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = data_dir() else { return .None }
+    .Some(std.path.join(dir, "events.json"))
+}
+
+fn load_task_lists() -> Vec<TaskList> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let lists = [default_task_list()]
+    if task_storage_path() is .Some(path) {
+        if read_stored(path) is .Some(stored) {
+            for item in stored.task_lists { lists.push(item.clone()) }
+        }
+    }
+    lists
+}
+
+fn write_task_storage(path: str, stored: StoredEvents) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let json = std.json.encode(stored)
+    let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { _ => false }
+    if !ok { std.sys.Stdio.eprintln("Could not save task lists.") }
+    ok
+}
+
+fn create_task_list(name: str) -> Option<TaskList> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = data_dir() else { return .None }
+    if !ensure_data_dir(dir) { return .None }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "events.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return .None }
+    let clean = name.trim()
+    if clean.is_empty() { return .None }
+    let .Some(path) = task_storage_path() else { return .None }
+    let .Some(stored) = read_stored(path) else { return .None }
+    if std.text.ascii_lower_str(clean) == "local tasks" { return .None }
+    for item in stored.task_lists {
+        if std.text.ascii_lower_str(item.name) == std.text.ascii_lower_str(clean) { return .None }
+    }
+    let next = if stored.next_list_id == 0 { 1u64 } else { stored.next_list_id }
+    if next >= LOCAL_ID_LIMIT { return .None }
+    let item = TaskList { id: "local-list-${next}", name: clean.clone() }
+    stored.task_lists.push(item.clone())
+    stored.next_list_id = next + 1
+    if !write_task_storage(path, stored) { return .None }
+    .Some(item)
+}
+
+fn delete_task_list(id: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = data_dir() else { return false }
+    if !ensure_data_dir(dir) { return false }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "events.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let locked = try { std.sys.Fs.lock(fd, .Exclusive)?; true } catch { _ => false }
+    if !locked { return false }
+    if id == "local" { return false }
+    let .Some(path) = task_storage_path() else { return false }
+    let .Some(stored) = read_stored(path) else { return false }
+    let kept = Vec.new<TaskList>()
+    let found = false
+    for item in stored.task_lists {
+        if item.id == id { found = true } else { kept.push(item.clone()) }
+    }
+    if !found { return false }
+    stored.task_lists = kept
+    for i in 0..stored.events.len() {
+        if stored.events[i].task && stored.events[i].task_list == id { stored.events[i].task_list = "" }
+    }
+    write_task_storage(path, stored)
+}
+
+fn create_task_list_ui(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if create_task_list(s.task_list_edit.value) is .Some(item) {
+        s.task_lists = load_task_lists()
+        s.task_filter = item.id
+        s.task_list_edit.set("")
+        s.notice = "Task list created."
+    } else { s.notice = "Enter a unique list name and try again." }
+}
+
+fn delete_task_list_ui(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    if delete_task_list(s.task_filter) {
+        s.task_filter = ""
+        s.task_lists = load_task_lists()
+        if task_storage_path() is .Some(path) {
+            if load_events(path) is .Some(rows) { s.local = rows }
+        }
+        refresh(mut s)
+        s.notice = "List deleted. Its tasks moved to Local tasks."
+    } else { s.notice = "Could not delete this list." }
+}

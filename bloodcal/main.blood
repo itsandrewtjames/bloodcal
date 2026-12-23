@@ -1,7 +1,8 @@
 namespace bloodcal
 
 enum Msg {
-    Setting(u64), Command(u64), Move(i64), Period(i64), Today, Pick(std.time.Date), View(u64), Panel(str),
+    Visibility(str), ConvertZone, QueueSave, ForgetWrite(str), Snooze(u64, i64), SyncPoll, DismissChange(str), TaskList(str), TaskListName(ui.FieldChange), CreateTaskList, DeleteTaskList, SelectTaskList(str),
+    ZoneInput(ui.FieldChange), Resize(u64, i64), Setting(u64), Command(u64), Move(i64), Period(i64), Today, Pick(std.time.Date), View(u64), Panel(str),
     New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
     Cancel, Query(ui.FieldChange), Scope(bool), Following, Tick, Refresh, Link, Full,
     Step(i64), Open, Destination(u64), RemoveSelected,
@@ -10,6 +11,16 @@ enum Msg {
 
 struct State {
     day: std.time.Date
+    outbox: Outbox = Outbox {}
+    choices: Vec<Destination> = []
+    alerts: Vec<ReminderReceipt> = []
+    sync_started: i64 = 0
+    changes: Vec<GoogleChange> = []
+    task_lists: Vec<TaskList> = []
+    task_filter: str = ""
+    task_list_edit: ui.TextField = ui.TextField {}
+    zone_input: ui.TextField = ui.TextField {}
+    zone_labels: Vec<str> = []
     minute: i64 = 0
     prefs: Preferences = Preferences {}
     now: std.time.Date
@@ -36,8 +47,12 @@ struct State {
     unanswered: u64 = 0
 }
 
-fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env } {
-    let start = bloodcal.calendar.grid_start(s.day)
+fn refresh(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    s.zone_labels = []
+    if s.view <= 2 && !s.prefs.second_zone.is_empty() {
+        s.zone_labels = secondary_hours(s.day, s.prefs.second_zone)
+    }
+    let start = month_grid(s.day, s.prefs.week_start)
     let end = std.time.add_days(start, 41)
     if s.view == 2 && (s.prefs.rolling || s.prefs.week_days != 7) {
         start = s.day
@@ -59,6 +74,7 @@ fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     s.unanswered = 0
     if s.linked {
         if s.fetched.is_empty() {
+            s.changes = google_changes()
             s.connected = destinations()
             s.linked_rows = provider_rows()
             s.fetched = "cached"
@@ -78,7 +94,7 @@ fn refresh(mut s: State) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-fn close_panel(mut s: State) needs { std.sys.Fs, std.sys.Env } {
+fn close_panel(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
     s.panel = ""
     s.editing = false
     s.single = false
@@ -91,7 +107,7 @@ fn begin_edit(mut s: State, index: u64) needs { std.sys.Process, std.sys.Env } {
     if index >= s.events.len() { return }
     s.selected = index
     let e = whole_event(s.events[index])
-    if !e.remote || !e.task || day_no(e.date) != 0 { s.day = e.date }
+    if !e.undated && (!e.task || day_no(e.date) != 0) { s.day = e.date }
     s.editing = true
     s.single = false
     s.following = false
@@ -129,10 +145,6 @@ fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, st
     if e.read_only { return }
     if e.remote || s.destination > 0 {
         if e.remote && (!s.linked || !e.can_edit) { return }
-        if !deleting && !s.editor.reminder.value.is_empty() {
-            s.notice = "Clear the local reminder before saving to a provider."
-            return
-        }
         let ok = false
         if deleting { ok = provider_save("delete", e, "") }
         else if replacement is .Some(item) {
@@ -159,7 +171,7 @@ fn save_change(mut s: State, deleting: bool) needs { std.sys.Env, std.sys.Fs, st
         }
         s.local = saved_rows(updated)
     }
-    if replacement is .Some(item) { s.day = item.date }
+    if replacement is .Some(item) { if !item.undated { s.day = item.date } }
     close_panel(mut s)
 }
 
@@ -176,7 +188,7 @@ fn toggle_task(mut s: State, index: u64) needs { std.sys.Env, std.sys.Fs, std.sy
         return
     }
     let changed = Event { done: !e.done, repeat: "", until: "", every: "", days: "", count: "", excluded: "", ..e.clone() }
-    let rows = apply_edit(s.local, e.source, e.date, true, .Some(changed))
+    let rows = if e.done { apply_edit(s.local, e.source, e.date, false, .Some(changed)) } else { complete_local_task(s.local, e) }
     if commit_local(s.local, rows) { s.local = saved_rows(rows); refresh(mut s) }
     else { s.notice = "Task changed elsewhere or could not be saved. Refresh and retry." }
 }
@@ -213,7 +225,7 @@ fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.St
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    if !(msg is .Tick) && !(msg is .Editor(_)) { s.notice = "" }
+    if !(msg is .Tick) && !(msg is .SyncPoll) && !(msg is .Editor(_)) { s.notice = "" }
     match move msg {
         .Move(n) => { s.day = std.time.add_days(s.day, n); refresh(mut s) }
         .Period(n) => {
@@ -228,6 +240,11 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             else if i == 21 { s.prefs.hide_done = !s.prefs.hide_done }
             else if i == 22 { s.prefs.combine = !s.prefs.combine }
             else if i == 23 { s.prefs.reminders = !s.prefs.reminders }
+            else if i == 24 && s.prefs.hour_height > 36 { s.prefs.hour_height -= 12 }
+            else if i == 25 && s.prefs.hour_height < 96 { s.prefs.hour_height += 12 }
+            else if i == 26 { s.prefs.fahrenheit = !s.prefs.fahrenheit }
+            else if i >= 30 && i <= 36 { s.prefs.week_start = i - 30 }
+            if s.panel.is_empty() && !write_prefs(s.prefs) { s.notice = "Cannot save timeline scale." }
         }
         .Command(i) => {
             let action: Msg = match i {
@@ -249,8 +266,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .View(n) => { s.view = n; close_panel(mut s) }
         .Panel(name) => {
             s.panel = move name
+            if s.panel == "visibility" { s.choices = calendar_choices() }
+            if s.panel == "outbox" {
+                if data_dir() is .Some(dir) {
+                    if outbox_read(dir) is .Some(box) { s.outbox = move box }
+                    else { s.notice = "Could not read pending changes." }
+                }
+            }
+            if s.panel == "alerts" { s.alerts = recent_reminders() }
+            if s.panel == "tasks" { s.task_lists = load_task_lists() }
             s.query.set("")
-            if s.panel == "prefs" { s.query.set(s.prefs.quiet) }
+            if s.panel == "prefs" { s.query.set(s.prefs.quiet); s.zone_input.set(s.prefs.second_zone) }
             else if s.panel == "commands" { cmds.focus(ui.key("root").child("command")) }
             else if s.panel != "help" { refresh(mut s) }
             if s.panel == "search" { cmds.focus(ui.key("root").child("list-panel").child("query")) }
@@ -264,14 +290,53 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
         }
         .NewTask => {
+            s.task_lists = load_task_lists()
             if s.linked { s.connected = dav_task_destinations() }
             s.editor = new_editor(s.day)
             s.editor.original.task = true
+            if find_task_list(s.task_lists, s.task_filter).is_some() { s.editor.task_list = s.task_filter.clone() }
             s.editing = false
             s.destination = 0
             s.panel = "edit"
             cmds.focus(ui.key("edit-root").child("edit-scroll").child("edit-title"))
         }
+        .ForgetWrite(id) => {
+            if data_dir() is .Some(dir) {
+                if forget_write(dir, id) { s.outbox = outbox_read(dir) ?? Outbox {} }
+                else { s.notice = "Change unavailable or sync in progress." }
+            }
+        }
+        .Visibility(id) => {
+            let next = toggle_calendar(s.prefs, id)
+            if write_prefs(next) { s.prefs = move next }
+            else { s.notice = "Could not save calendar visibility." }
+        }
+        .ConvertZone => convert_editor(mut s)
+        .QueueSave => {
+            if !s.editor.zone.value.trim().is_empty() { convert_editor(mut s); return move cmds }
+            if editor_value(s.editor) is .Some(e) {
+                let dest = if s.destination > 0 && s.destination <= s.connected.len() { s.connected[s.destination-1].id.clone() } else { "" }
+                if enqueue(if e.remote { "update" } else { "create" }, e, dest) {
+                    close_panel(mut s)
+                    s.notice = "Queued for next sync."
+                } else { s.notice = "Could not queue. Check pending changes." }
+            }
+        }
+        .Snooze(i, delay) => {
+            if i < s.alerts.len() && snooze(s.alerts[i].key, delay) { s.alerts = recent_reminders() }
+            else { s.notice = "Reminder unavailable." }
+        }
+        .DismissChange(id) => {
+            if google_dismiss_change(id) { s.changes = google_changes() }
+            else { s.notice = "Could not dismiss this update. Refresh and try again." }
+        }
+        .TaskList(id) => s.editor.task_list = move id
+        .TaskListName(c) => { let _ = s.task_list_edit.apply_change(c) }
+        .CreateTaskList => create_task_list_ui(mut s)
+        .DeleteTaskList => delete_task_list_ui(mut s)
+        .SelectTaskList(id) => s.task_filter = move id
+        .ZoneInput(c) => { let _ = s.zone_input.apply_change(c) }
+        .Resize(i, duration) => preview_resize(mut s, i, duration)
         .Drop(i, d, hour) => preview_drop(mut s, i, d, hour)
         .Edit(i) => begin_edit(mut s, i)
         .Open => { let i = s.selected; begin_edit(mut s, i) }
@@ -315,6 +380,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .Save => {
+            if !s.editor.zone.value.trim().is_empty() { convert_editor(mut s); return move cmds }
             if s.editor.notify_guests && s.panel == "edit" && editor_error(s.editor).is_empty() {
                 s.panel = "notify"
             } else { save_change(mut s, false) }
@@ -323,6 +389,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         .Confirm => save_change(mut s, true)
         .Cancel => {
             if s.panel == "prefs" {
+                let zone = s.zone_input.value.trim()
+                if !zone.is_empty() && (!dav_zone_name(zone) || dav_zone_offset(zone, 0).is_none()) {
+                    s.notice = "Enter an IANA zone such as Europe/London, or clear the field."
+                    return move cmds
+                }
+                s.prefs.second_zone = zone.clone()
                 s.prefs.quiet = s.query.value.trim().clone()
                 if !write_prefs(s.prefs) { s.notice = "Preferences could not be saved." }
                 close_panel(mut s)
@@ -353,11 +425,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .SendReply => {
             if s.panel == "rsvp" && s.editor.original.can_reply {
-                if s.editor.original.id.starts_with("google:") && google_write(s.response, s.editor.original) {
+                if s.editor.original.id.starts_with("google:") && enqueue(s.response, s.editor.original, "") {
                     s.fetched = ""
                     close_panel(mut s)
-                    s.notice = "Response submitted."
-                } else { s.notice = "The calendar service did not confirm your response. Check it before retrying." }
+                    s.notice = "Response queued."
+                    cmds.send(.SyncCalendars)
+                } else { s.notice = "Could not queue your response. Check pending changes." }
             }
         }
         .Join(url) => {
@@ -380,12 +453,31 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
             }
         }
         .SyncCalendars => {
+            let token = std.time.wall_ns()
+            if s.sync_started != 0 { s.notice = "Sync already in progress." }
+            else if launch_sync("${token}") {
+                s.sync_started = token
+                s.notice = "Syncing calendars…"
+                cmds.after(std.time.millis(400), .SyncPoll)
+            } else { s.notice = "Could not start sync. Run bloodcal sync in the terminal." }
+        }
+        .SyncPoll => {
             if data_dir() is .Some(dir) {
-                let result = sync_calendars(dir)
-                s.feeds = subscribed_events(dir)
-                s.fetched = ""
-                refresh(mut s)
-                s.notice = if result == 0 { "Calendars refreshed." } else { "Sync incomplete. Check provider status in the terminal." }
+                if sync_result(dir, "${s.sync_started}") is .Some(code) {
+                    s.sync_started = 0
+                    s.outbox = outbox_read(dir) ?? Outbox {}
+                    s.fetched = ""
+                    s.feeds = subscribed_events(dir)
+                    if s.panel.is_empty() || s.panel == "connection" || s.panel == "changes" { refresh(mut s) }
+                    s.notice = match code {
+                        "0" => "Calendars refreshed."
+                        "6" => "A sync is already running. Refresh when it finishes."
+                        _ => "Sync incomplete. Check pending changes and provider status."
+                    }
+                } else if std.time.wall_ns() - s.sync_started > 300000000000 {
+                    s.sync_started = 0
+                    s.notice = "Sync status unavailable. Refresh to check the result."
+                } else { cmds.after(std.time.millis(500), .SyncPoll) }
             }
         }
         .Link => {
@@ -406,6 +498,18 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "outbox" { return outbox_cli(args) }
+        if args.len() == 3 && args[0] == "snooze" {
+            let alerts = recent_reminders()
+            let delay = cli_id(args[2])
+            if delay < 1 || delay > 60 { return 2 }
+            for r in alerts {
+                let key = try { std.json.decode<ReminderKey>(r.key)? } catch { _ => continue }
+                if key.id == args[1] && snooze(r.key, delay.to_i64()) { return 0 }
+            }
+            return 4
+        }
+        if args.len() == 2 && args[0] == "--sync-child" { return sync_child(args[1]) }
         if args.len() == 2 && args[0] == "google" && args[1] == "login" {
             provide { GoogleSocket } { return google_authorize() }
         }
@@ -416,6 +520,7 @@ pub fn main() -> u8 {
         let d = bloodcal.calendar.today()
         let prefs = read_prefs()
         let state = State { view: prefs.default_view, prefs: prefs.clone(), day: d, now: d, theme: palette(), local: move events, editor: new_editor(d) }
+        state.task_lists = load_task_lists()
         state.linked = prefs.connected
         if std.os.args().contains("--quick-add") { state.panel = "quick" }
         if data_dir() is .Some(dir) { state.feeds = subscribed_events(dir) }

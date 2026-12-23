@@ -69,11 +69,13 @@ pub fn main() -> u8 {
             }
             return 3u8
         }
-        if args[0] == "create" {
+        if args[0] == "create" || args[0] == "create-second" {
             let dates = dav_destinations()
             if dates.is_empty() { return 3u8 }
             let day = try { std.time.parse_date("2026-12-22")? } catch { _ => return 3u8 }
-            let event = Event { date: day, title: "Created", time: "09:00", end_time: "10:00", id: dates[0].id.clone() }
+            let index = if args[0] == "create-second" { 1u64 } else { 0u64 }
+            if index >= dates.len() { return 3u8 }
+            let event = Event { date: day, title: "Created", time: "09:00", end_time: "10:00", reminder: "15", id: dates[index].id.clone() }
             return if dav_write("create", event) { 0u8 } else { 4u8 }
         }
         2u8
@@ -89,6 +91,7 @@ cat > "$root/server.py" <<'PY'
 import base64, http.server, pathlib, sys
 from xml.sax.saxutils import escape
 
+last_auth = ""
 state = {
     "/cal/event.ics": ("1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event\r\nDTSTART:20261222T090000\r\nDTEND:20261222T100000\r\nSUMMARY:Meeting\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
     "/cal/zoned.ics": ("1", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:zoned\r\nDTSTART;TZID=America/New_York:20261222T090000\r\nDTEND;TZID=America/New_York:20261222T100000\r\nSUMMARY:Zoned\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
@@ -107,7 +110,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def authorized(self):
-        return self.headers.get("Authorization") == "Basic " + base64.b64encode(b"user:pass").decode()
+        return self.headers.get("Authorization") in [
+            "Basic " + base64.b64encode(v).decode() for v in (b"user:pass", b"user2:pass2")
+        ]
     def multi(self, content):
         self.send(207, '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' + content + '</d:multistatus>')
     def do_PROPFIND(self):
@@ -125,7 +130,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         kind = "VTODO" if 'name="VTODO"' in query else "VEVENT"
         self.multi("".join(response(path, f'<d:getetag>"{etag}"</d:getetag><c:calendar-data>{xml(raw)}</c:calendar-data>') for path, (etag, raw) in state.items() if f"BEGIN:{kind}" in raw))
     def do_PUT(self):
+        global last_auth
         if not self.authorized(): return self.send(401)
+        last_auth = self.headers.get("Authorization")
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         existing = state.get(self.path)
         if existing and self.headers.get("If-Match") != f'"{existing[0]}"': return self.send(412)
@@ -139,6 +146,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         del state[self.path]
         self.send(204)
     def do_GET(self):
+        if self.path == "/last-auth": return self.send(200, last_auth)
         if self.path == "/inspect":
             return self.send(200, state["/cal/zoned.ics"][1])
         self.send(404)
@@ -166,7 +174,19 @@ port=$(cat "$root/port")
 export XDG_DATA_HOME="$root/data" PATH="$root/bin:$PATH" TZ=UTC
 printf 'pass\n' | "$root/harness" dav setup caldav "http://127.0.0.1:$port/" user
 [[ $(stat -c %a "$root/data/bloodcal/dav/password") == 600 ]]
-[[ $(stat -c %a "$root/data/bloodcal/dav/store.json") == 600 ]]
+[[ $(stat -c %a "$root/data/bloodcal/dav/accounts.json") == 600 ]]
+python3 - "$root/data/bloodcal/dav" <<'PYLEGACY'
+import json, pathlib, sys
+directory = pathlib.Path(sys.argv[1])
+accounts = directory / "accounts.json"
+store = json.loads(accounts.read_text())["accounts"][0]
+store.pop("password_file", None)
+legacy = directory / "store.json"
+legacy.write_text(json.dumps(store))
+legacy.chmod(0o600)
+accounts.unlink()
+PYLEGACY
+"$root/harness" dav sync
 "$root/harness" dump | tee "$root/rows" | grep -F 'Meeting|false|false|true'
 grep -F 'Task|true|false|true' "$root/rows"
 grep -F 'Zoned time: 14:00' "$root/rows"
@@ -181,6 +201,12 @@ if "$root/harness" toggle; then echo 'Stale task write succeeded' >&2; exit 1; f
 "$root/harness" dump | grep -F 'Created|false|false|true'
 "$root/harness" delete
 if "$root/harness" dump | grep -F 'Task|'; then echo 'Deleted task remains' >&2; exit 1; fi
+printf 'pass2\n' | "$root/harness" dav setup caldav "http://127.0.0.1:$port/" user2
+[[ $(stat -c %a "$root/data/bloodcal/dav/password-1") == 600 ]]
+"$root/harness" dav status | grep -F 'user2'
+"$root/harness" create-second
+[[ $(curl -fsS "http://127.0.0.1:$port/last-auth") == "Basic dXNlcjI6cGFzczI=" ]]
+"$root/harness" dav sync
 echo 'CalDAV discovery, sync, conditional writes, creation and deletion passed.'
 printf '{"connected":true}\n' > "$root/data/bloodcal/preferences.json"
 python3 - "$binary" <<'PY'

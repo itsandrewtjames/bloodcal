@@ -1,7 +1,7 @@
 namespace bloodcal
 
 @derive(std.Json)
-struct ReminderReceipt { key: str, minute: i64 }
+struct ReminderReceipt { key: str, minute: i64, again: i64 = 0, title: str = "" }
 
 @derive(std.Json)
 struct ReminderLog { receipts: Vec<ReminderReceipt> }
@@ -16,7 +16,7 @@ fn reminder_now() -> i64 needs { std.sys.Clock } {
 }
 
 fn reminder_due(e: Event, now: i64) -> Option<i64> {
-    if e.id.starts_with("omacal:") || (e.task && e.done) || e.reminder.is_empty() { return .None }
+    if e.undated || e.id.starts_with("omacal:") || (e.task && e.done) || e.reminder.is_empty() { return .None }
     for i in 0..e.reminder.len() {
         let c = e.reminder.byte(i)
         if c < 48 || c > 57 { return .None }
@@ -34,9 +34,14 @@ fn reminder_due(e: Event, now: i64) -> Option<i64> {
 }
 
 fn reminder_key(e: Event) -> str {
+    let identity = if e.local_id > 0 { "local:${e.local_id}" } else { e.id.clone() }
+    if e.remote {
+        let parts = e.id.split(":")
+        if parts.len() == 5 { identity = "${parts[0]}:${parts[1]}:${parts[2]}:${parts[3]}" }
+    }
     std.json.encode(ReminderKey {
-        id: e.id.clone(), date: std.time.format_date(e.date), time: e.time.clone(),
-        title: if e.id.is_empty() { e.title.clone() } else { "" }, lead: e.reminder.clone()
+        id: identity, date: std.time.format_date(e.date), time: e.time.clone(),
+        title: if e.id.is_empty() && e.local_id == 0 { e.title.clone() } else { "" }, lead: e.reminder.clone()
     })
 }
 
@@ -86,35 +91,95 @@ fn reminder_dispatch(dir: str, events: Vec<Event>, now: i64) needs { std.sys.Fs,
     }
     log.receipts = recent
     for e in events {
-        let .Some(due) = reminder_due(e, now) else { continue }
+        if e.undated || (e.task && e.done) { continue }
         let key = reminder_key(e)
-        if reminder_seen(log, key) { continue }
-        log.receipts.push(ReminderReceipt { key: key.clone(), minute: due })
+        let prior = log.clone()
+        if reminder_seen(log, key) {
+            let ready = false
+            for i in 0..log.receipts.len() {
+                let receipt = log.receipts[i]
+                if receipt.key == key && receipt.again > 0 && receipt.again <= now && now - receipt.again <= 60 {
+                    ready = true
+                    log.receipts[i].again = 0
+                    log.receipts[i].minute = now
+                    break
+                }
+            }
+            if !ready { continue }
+        } else {
+            if reminder_due(e, now).is_none() { continue }
+            log.receipts.push(ReminderReceipt { key: key.clone(), minute: now, title: e.title.clone() })
+        }
         if !reminder_save(path, log) {
             std.sys.Stdio.eprintln("Could not save reminder history.")
             return
         }
         if !reminder_notify(e) {
-            let kept = Vec.new<ReminderReceipt>()
-            for receipt in log.receipts {
-                if receipt.key != key { kept.push(receipt.clone()) }
-            }
-            log.receipts = kept
+            log = move prior
             if !reminder_save(path, log) { std.sys.Stdio.eprintln("Could not update reminder history.") }
         }
     }
 }
 
 fn check_reminders(events: Vec<Event>) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if events.is_empty() { return }
     let now = reminder_now()
-    let due = false
-    for e in events {
-        if reminder_due(e, now).is_some() { due = true; break }
-    }
-    if !due { return }
     let .Some(dir) = data_dir() else { return }
     if !ensure_data_dir(dir) { return }
-    reminder_dispatch(dir, events, now)
+    let .Some(log) = reminder_load(std.path.join(dir, "reminders.json")) else { return }
+    for r in log.receipts {
+        if r.again > 0 && r.again <= now && now - r.again <= 60 { reminder_dispatch(dir, events, now); return }
+    }
+    for e in events {
+        if reminder_due(e, now).is_some() { reminder_dispatch(dir, events, now); return }
+    }
+}
+
+fn recent_reminders() -> Vec<ReminderReceipt> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let rows = Vec.new<ReminderReceipt>()
+    let .Some(dir) = data_dir() else { return rows }
+    let .Some(log) = reminder_load(std.path.join(dir, "reminders.json")) else { return rows }
+    let now = reminder_now()
+    for r in log.receipts {
+        if !r.title.is_empty() && now - r.minute <= 1440 { rows.push(r.clone()) }
+    }
+    rows
+}
+
+fn snooze(key: str, delay: i64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if delay < 0 || delay > 60 { return false }
+    let .Some(dir) = data_dir() else { return false }
+    let path = std.path.join(dir, "reminders.json")
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "reminders.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { _ => return false }
+    let .Some(log) = reminder_load(path) else { return false }
+    for i in 0..log.receipts.len() {
+        if log.receipts[i].key == key {
+            log.receipts[i].again = if delay == 0 { 0 } else { reminder_now() + delay }
+            return reminder_save(path, log)
+        }
+    }
+    false
+}
+
+fn draw_alerts(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, body: ui.StyleId) {
+    v.text("title", "Recent reminders", heading)
+    if s.alerts.is_empty() { v.text("empty", "No reminders in the last 24 hours.", body) }
+    v.scroll("alerts", ui.Box { h: .Fill, w: .Fill, gap: 10.0 }) { mut v =>
+        for i in 0..s.alerts.len() {
+            let r = s.alerts[i]
+            let info = if r.again > 0 { "Snoozed until ${clock_text(r.again % 1440)}" } else { "Delivered at ${clock_text(r.minute % 1440)}" }
+            v.text_box("name-${i}", "${r.title} · ${info}", .Fill, .Hug, body)
+            v.row("later-${i}", ui.Box { gap: 6.0 }) { mut v =>
+                for delay in [5i64, 15i64, 60i64] {
+                    v.button_box("delay-${delay}", "Snooze ${delay} min", .Hug, .Hug, button, .Snooze(i, delay))
+                }
+                if r.again > 0 { v.button_box("cancel", "Cancel snooze", .Hug, .Hug, button, .Snooze(i, 0)) }
+            }
+        }
+    }
+    v.button_box("close", "Done", .Hug, .Hug, button, .Cancel)
 }
 
 test "reminder due uses local event time and lead minutes" {
@@ -156,11 +221,12 @@ fn remind_once(dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, s
     if !prefs.reminders { return 0 }
     let .Some(rows) = load_events(std.path.join(dir, "events.json")) else { return 4 }
     if prefs.connected {
+        check_google_notifications()
         for e in provider_rows() { rows.push(e.clone()) }
     }
     let today = bloodcal.calendar.today()
     let alerts = Vec.new<Event>()
-    for e in expand(rows, std.time.add_days(today, -1), std.time.add_days(today, 8)) {
+    for e in expand(rows, std.time.add_days(today, -2), std.time.add_days(today, 8)) {
         if !e.reminder.is_empty() && (prefs.quiet.is_empty() || !std.text.lower(e.title).contains(std.text.lower(prefs.quiet))) {
             alerts.push(e.clone())
         }

@@ -15,12 +15,11 @@ forward, back = ("l","h") if oma else ("Page_Down","Page_Up")
 def sample(pid):
     values = process(pid)
     values["processes"] = 1
-    if oma:
-        for path in Path(f"/proc/{pid}/task").glob("*/children"):
-            for child in path.read_text().split():
-                other = sample(int(child))
-                for field in values:
-                    if field != "at": values[field] += other[field]
+    for path in Path(f"/proc/{pid}/task").glob("*/children"):
+        for child in path.read_text().split():
+            other = sample(int(child))
+            for field in values:
+                if field != "at": values[field] += other[field]
     return values
 
 def process(pid):
@@ -113,7 +112,7 @@ with tempfile.TemporaryDirectory(prefix="bloodcal-perf-") as tmp:
                BLOODCAL_GRAPHICS_DEBUG="1")
     (root/"bloodcal").mkdir()
     events = [dict(title=f"Example {i}",date=today.replace(day=i%28+1).isoformat(),
-                   time=f"{i%24:02}:00") for i in range(100)]
+                   time=f"{i%24:02}:00",end_time=f"{i%24:02}:30") for i in range(100)]
     (root/"bloodcal/events.json").write_text(json.dumps(dict(events=events)))
     (root/"sway.conf").write_text("output HEADLESS-1 mode 1706x2138 scale 2\ndefault_border pixel 4\n")
     if oma:

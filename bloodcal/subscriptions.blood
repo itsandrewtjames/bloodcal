@@ -82,7 +82,9 @@ pub fn subscribed_events(dir: str) -> Vec<Event> needs { std.sys.Fs } {
             for i in 0..events.len() {
                 let event = events[i].clone()
                 event.calendar = sub.name.clone()
-                event.id = "webcal:${sub.name}:${i}"
+                event.calendar_key = "webcal:${sub.name}"
+                let identity = if event.id.is_empty() { "${i}" } else { event.id.clone() }
+                event.id = "webcal:${sub.name}:${identity}"
                 result.push(event)
             }
         }

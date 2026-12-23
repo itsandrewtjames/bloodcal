@@ -61,6 +61,24 @@ with TemporaryDirectory() as tmp:
     run("subscribe", "Zoned", "https://calendar.example.test/zoned")
     rows = json.loads(run("events", "list", "--from", "2026-12-22", "--to", "2026-12-23", "--json"))["data"]
     assert {(r["title"], r["time"]) for r in rows} >= {("UTC meeting", "11:00"), ("New York meeting", "14:00")}
+    mixed = ("BEGIN:VCALENDAR\nVERSION:2.0\n"
+             "BEGIN:VEVENT\nUID:zone-series\nSUMMARY:Weekly NY\n"
+             "DTSTART;TZID=America/New_York:20260301T090000\n"
+             "DTEND;TZID=America/New_York:20260301T100000\n"
+             "RRULE:FREQ=WEEKLY;COUNT=3\n"
+             "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Weekly NY\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT\n"
+             "BEGIN:VEVENT\nUID:plain\nSUMMARY:Plain\nDTSTART:20260302T100000\nEND:VEVENT\n"
+             "END:VCALENDAR\n")
+    feed.write_text(mixed)
+    env["XDG_DATA_HOME"] = str(root / "mixed")
+    run("import", feed.name)
+    rows = json.loads(run("events", "list", "--from", "2026-03-01", "--to", "2026-03-16", "--json"))["data"]
+    assert [(r["date"], r["time"]) for r in rows if r["title"] == "Weekly NY"] == [
+        ("2026-03-01", "14:00"), ("2026-03-08", "13:00"), ("2026-03-15", "13:00")]
+    assert len([r for r in rows if r["title"] == "Plain"]) == 1
+    exported = run("export")
+    assert "BEGIN:VALARM" in exported and "TRIGGER:-PT15M" in exported
+    env["XDG_DATA_HOME"] = str(root / "other")
     feed.write_text(zoned.replace("END:VEVENT", "RRULE:FREQ=WEEKLY\nEND:VEVENT"))
     run("import", feed.name, status=1)
     before = cache.read_bytes()

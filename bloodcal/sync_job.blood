@@ -1,0 +1,37 @@
+namespace bloodcal
+
+// Each UI checks the receipt for the job it started. Only a single account
+// refresh may run in a profile, including scheduled and command-line syncs.
+fn locked_sync(dir: str) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if !ensure_data_dir(dir) { return 4 }
+    let fd = try { std.sys.Fs.open(std.path.join(dir, "sync.lock"), .ReadWriteCreateNoFollow)? } catch { _ => return 4 }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)? } catch { _ => return 6 }
+    let code = sync_calendars(dir)
+    if code != 0 { return code }
+    if drain_outbox(dir) { 0 } else { 4 }
+}
+
+fn sync_child(token: str) -> u8 needs { std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if token.is_empty() || token.len() > 20 || !ics_digits(token) { return 2 }
+    let .Some(dir) = data_dir() else { return 4 }
+    let result = locked_sync(dir)
+    let receipt = std.path.join(dir, "sync-${token}.result")
+    try { std.sys.Fs.write_atomic(receipt, std.bytes.of_str("${result}"))? } catch { _ => return 4 }
+    result
+}
+
+fn launch_sync(token: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("setsid")
+    let launcher = std.sys.Env.var("BLOODCAL_LAUNCHER") ?? "bloodcal"
+    for arg in ["-f", launcher, "--sync-child", token.clone()] { std.sys.arg(mut cmd, arg.clone()) }
+    std.sys.timeout(mut cmd, 2000000000u64)
+    try { let r = std.sys.Process.run(cmd)?; !r.timed_out && (r.status is .Code { code: 0 }) } catch { _ => false }
+}
+
+fn sync_result(dir: str, token: str) -> Option<str> needs { std.sys.Fs } {
+    let receipt = std.path.join(dir, "sync-${token}.result")
+    let code = try { std.sys.Fs.read_text(receipt)? } catch { _ => return .None }
+    try { std.sys.Fs.remove(receipt)? } catch { _ => {} }
+    .Some(code)
+}

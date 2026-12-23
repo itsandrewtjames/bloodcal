@@ -1,6 +1,8 @@
 namespace bloodcal
 
 struct Editor {
+    zone: ui.TextField = ui.TextField {}
+    task_list: str = "local"
     notify_guests: bool = false
     make_meet: bool = false
     original: Event
@@ -22,7 +24,7 @@ struct Editor {
 }
 
 enum EditMsg {
-    Guests(ui.FieldChange),
+    Zone(ui.FieldChange), Guests(ui.FieldChange),
     Count(ui.FieldChange),
     Days(ui.FieldChange),
     Interval(ui.FieldChange),
@@ -46,13 +48,14 @@ fn new_editor(day: std.time.Date) -> Editor {
 fn edit_event(e: Event) -> Editor {
     Editor {
         original: e.clone(),
+        task_list: task_list_id(e),
         guests: editor_field(e.guests.clone()),
         count: editor_field(e.count.clone()),
         days: editor_field(e.days.clone()),
         every: editor_field(e.every.clone()),
         end_date: editor_field(e.end_date.clone()),
         title: editor_field(e.title.clone()),
-        date: editor_field(std.time.format_date(e.date)),
+        date: editor_field(if e.task && e.undated { "" } else { std.time.format_date(e.date) }),
         time: editor_field(e.time.clone()),
         end: editor_field(e.end_time.clone()),
         location: editor_field(e.location.clone()),
@@ -66,13 +69,14 @@ fn edit_event(e: Event) -> Editor {
 
 fn update_editor(mut ed: Editor, move msg: EditMsg) {
     match move msg {
+        .Zone(c) => { ed.zone.apply_change(c); return }
         .Guests(c) => { ed.guests.apply_change(c); return }
         .Count(c) => { ed.count.apply_change(c); return }
         .Days(c) => { ed.days.apply_change(c); return }
         .Interval(c) => { ed.every.apply_change(c); return }
         .LastDate(c) => { ed.end_date.apply_change(c); return }
         .Title(c) => { ed.title.apply_change(c); return }
-        .Date(c) => { ed.date.apply_change(c); return }
+        .Date(c) => { ed.date.apply_change(c); if ed.original.task && ed.date.value.trim().is_empty() { ed.all_day = true }; return }
         .Time(c) => { ed.time.apply_change(c); return }
         .End(c) => { ed.end.apply_change(c); return }
         .Location(c) => { ed.location.apply_change(c); return }
@@ -98,7 +102,12 @@ fn editor_date(value: str) -> Option<std.time.Date> {
 
 fn editor_error(ed: Editor) -> str {
     if ed.title.value.trim().is_empty() { return "Enter a title." }
-    let .Some(d) = editor_date(ed.date.value) else { return "Enter a valid date as YYYY-MM-DD." }
+    let d = if ed.original.task && ed.date.value.trim().is_empty() { std.time.Date { year: 1970, month: 1, day: 1 } } else {
+        let .Some(date) = editor_date(ed.date.value) else { return "Enter a valid date as YYYY-MM-DD." }
+        date
+    }
+    if ed.original.task && ed.date.value.trim().is_empty() && !ed.all_day { return "A timed task needs a due date." }
+    if ed.original.task && ed.date.value.trim().is_empty() && !ed.repeat.is_empty() { return "A repeating task needs a due date." }
     let rule = Event { date: d, time: "", title: "", end_date: ed.end_date.value.trim(), task: ed.original.task,
         repeat: ed.repeat.clone(), every: ed.every.value.trim(), count: ed.count.value.trim(), until: ed.until.value.trim(), days: ed.days.value.trim() }
     if !valid_series(rule) { return "Check last date and repeat settings. Use a count or an end date." }
@@ -133,9 +142,13 @@ fn editor_error(ed: Editor) -> str {
 
 fn editor_value(ed: Editor) -> Option<Event> {
     if !editor_error(ed).is_empty() { return .None }
-    let .Some(d) = editor_date(ed.date.value) else { return .None }
+    let undated = ed.original.task && ed.date.value.trim().is_empty()
+    let d = if undated { std.time.Date { year: 1970, month: 1, day: 1 } } else {
+        let .Some(date) = editor_date(ed.date.value) else { return .None }
+        date
+    }
     let e = Event {
-        date: d, notify_guests: ed.notify_guests, make_meet: ed.make_meet,
+        date: d, undated: undated, task_list: if ed.original.task && ed.task_list != "local" { ed.task_list.clone() } else { "" }, notify_guests: ed.notify_guests, make_meet: ed.make_meet,
         guests: ed.guests.value.trim().clone(),
         count: if ed.repeat.is_empty() { "" } else { ed.count.value.trim().clone() },
         days: if ed.repeat.is_empty() { "" } else { ed.days.value.trim().clone() },
@@ -177,9 +190,15 @@ fn draw_editor(s: State, mut v: ui.View<Msg>) {
             if s.editor.original.remote || s.destination > 0 {
                 v.text_box("link-warning", if s.editor.original.remote && !s.editor.original.repeat.is_empty() { "Saving or deleting affects only this occurrence on your connected calendar." } else { "Saving changes your connected calendar. Timed events need an end time." }, .Fill, .Hug, label)
             }
+            if s.editor.original.task && !s.editor.original.remote && s.destination == 0 {
+                v.text("task-list-label", "Task list", label)
+                for item in s.task_lists {
+                    v.button_box("task-list-${item.id}", item.name.clone(), .Hug, .Hug, if s.editor.task_list == item.id { active } else { button }, .TaskList(item.id.clone()))
+                }
+            }
             v.text("title-label", "Title", label)
             v.text_field("edit-title", "Title", s.editor.title, spec, { move c => Msg.Editor(.Title(move c)) })
-            v.text("date-label", "Date (YYYY-MM-DD)", label)
+            v.text("date-label", if s.editor.original.task { "Due date (YYYY-MM-DD, optional)" } else { "Date (YYYY-MM-DD)" }, label)
             v.text_field("edit-date", "Date", s.editor.date, spec, { move c => Msg.Editor(.Date(move c)) })
             if !s.editor.original.task {
                 v.text("end_date-label", "Last date (inclusive, optional)", label)
@@ -191,6 +210,12 @@ fn draw_editor(s: State, mut v: ui.View<Msg>) {
                 v.text_field("edit-time", "Start time", s.editor.time, spec, { move c => Msg.Editor(.Time(move c)) })
                 v.text("end-label", "End (HH:MM, optional)", label)
                 v.text_field("edit-end", "End time", s.editor.end, spec, { move c => Msg.Editor(.End(move c)) })
+            }
+            if (!s.editor.all_day && s.editor.repeat.is_empty()) || !s.editor.zone.value.is_empty() {
+                v.row("zone-entry", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text_field("source-zone", "Input time zone, e.g. Asia/Tokyo", s.editor.zone, spec, { move c => Msg.Editor(.Zone(move c)) })
+                    v.button_box("convert-zone", "Convert to local time", .Hug, .Hug, button, .ConvertZone)
+                }
             }
             v.text("location-label", "Location", label)
             v.text_field("edit-location", "Location", s.editor.location, spec, { move c => Msg.Editor(.Location(move c)) })
@@ -225,16 +250,17 @@ fn draw_editor(s: State, mut v: ui.View<Msg>) {
                 v.text_field("edit-until", "Repeat until", s.editor.until, spec, { move c => Msg.Editor(.Until(move c)) })
             }
             }
-            if !s.editor.original.remote && (s.destination == 0 || !s.editor.reminder.value.is_empty()) {
             v.text("reminder-label", "Reminder minutes before (optional)", label)
             v.text_field("edit-reminder", "Reminder minutes", s.editor.reminder, spec, { move c => Msg.Editor(.Reminder(move c)) })
-            }
         }
         if !s.notice.is_empty() { v.text_box("save-error", s.notice, .Fill, .Hug, label) }
         let error = editor_error(s.editor)
         if !error.is_empty() { v.text("edit-error", error, body) }
         v.row("edit-actions", ui.Box { gap: 8.0 }) { mut v =>
             v.button_box("save", "Save", .Hug, .Hug, active, .Save)
+            if (s.editor.original.remote || s.destination > 0) && !s.editor.notify_guests {
+                v.button_box("queue", "Save on next sync", .Hug, .Hug, button, .QueueSave)
+            }
             v.button_box("cancel", "Cancel", .Hug, .Hug, button, .Cancel)
             if s.editing { v.button_box("delete", "Delete", .Hug, .Hug, button, .Delete) }
         }

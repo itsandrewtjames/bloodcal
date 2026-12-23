@@ -15,7 +15,7 @@ if [[ ${1:-} != --session ]]; then
     export HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" XDG_DATA_HOME="$tmp/data" XDG_CONFIG_HOME="$tmp/config"
     export XDG_CACHE_HOME="$tmp/cache" XDG_STATE_HOME="$tmp/state" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$tmp/no-system-bus"
     unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
-    timeout 27s dbus-run-session -- "$root/test-desktop" --session
+    timeout 60s dbus-run-session -- "$root/test-desktop" --session
     exit
 fi
 tmp=$BLOODCAL_TEST_TMP
@@ -93,7 +93,10 @@ export SWAYSOCK=$(find "$tmp/runtime" -name 'sway-ipc*' -print -quit)
 pids+=("$!")
 for _ in {1..30}; do [[ -e $tmp/watcher-ready ]] && break; sleep .1; done
 [[ -e $tmp/watcher-ready ]] || { cat "$tmp/watcher.log" >&2; exit 1; }
-"$root/bloodcal" >"$tmp/app.log" 2>&1 &
+mkdir -p "$XDG_DATA_HOME/bloodcal"
+printf '%s\n' '{"week_start":6,"second_zone":"Europe/London","hour_height":60}' > "$XDG_DATA_HOME/bloodcal/preferences.json"
+"$root/run-linux" tasks list-create Research >/dev/null
+"$root/run-linux" >"$tmp/app.log" 2>&1 &
 app=$!
 pids+=("$app")
 wait_text() {
@@ -123,6 +126,18 @@ def walk(node):
         yield from walk(child)
 assert any(n.get("app_id") == "bloodcal" and n.get("pid") == int(sys.argv[1]) for n in walk(json.load(sys.stdin))), "BloodCal window missing"
 ' "$app"
+key 1
+wait_text 'London'
+wtype -M ctrl -k equal -m ctrl -s 300
+python3 - "$XDG_DATA_HOME/bloodcal/preferences.json" <<'PY'
+import json, sys
+settings = json.load(open(sys.argv[1]))
+assert settings["hour_height"] == 72 and settings["week_start"] == 6, settings
+PY
+key 3
+key x
+wait_text 'Research'
+key Escape
 key comma
 wait_text 'Preferences'
 key Escape
@@ -152,6 +167,36 @@ wait_text 'Smoke test event'
 key Escape
 key g
 wait_text 'Calendar connections'
+cat > "$tmp/bin/curl" <<'FEED'
+#!/bin/sh
+if [ -e "$BLOODCAL_TEST_TMP/delay" ]; then
+    touch "$BLOODCAL_TEST_TMP/running"
+    sleep 4
+    touch "$BLOODCAL_TEST_TMP/finished"
+fi
+printf 'BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:demo\nSUMMARY:Feed\nDTSTART;VALUE=DATE:20261223\nEND:VEVENT\nEND:VCALENDAR\n'
+FEED
+chmod +x "$tmp/bin/curl"
+"$root/run-linux" subscribe Demo https://example.invalid/demo.ics
+touch "$tmp/delay"
+key Return
+for _ in {1..25}; do [[ -e $tmp/running ]] && break; sleep .1; done
+[[ -e $tmp/running ]]
+key Escape
+key r
+wait_text 'Recent reminders'
+[[ ! -e $tmp/finished ]]
+key Escape
+for _ in {1..60}; do [[ -e $tmp/finished ]] && break; sleep .1; done
+[[ -e $tmp/finished ]]
+wait_text 'Calendars refreshed'
+key g
+key c
+key Escape
+key g
+wait_text 'Showing connected calendars'
+wait_text 'Visible calendars'
+wait_text 'Pending changes'
 key Escape
 "$root/bloodcal-tray" >"$tmp/tray-process.log" 2>&1 &
 tray=$!
@@ -168,4 +213,4 @@ grep -Fxq sync "$tmp/tray.log"
 for _ in {1..20}; do kill -0 "$tray" 2>/dev/null || break; sleep .1; done
 if kill -0 "$tray" 2>/dev/null; then echo 'Tray did not quit' >&2; exit 1; fi
 [[ ! -e $tmp/services.log ]] || { cat "$tmp/services.log" >&2; exit 1; }
-echo 'Desktop smoke passed: calendar, preferences, search, create, navigation, connections and tray.'
+echo 'Desktop smoke passed: second zone, zoom, lists, preferences, search, create, navigation, delayed sync, connections and tray.'

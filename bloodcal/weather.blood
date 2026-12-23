@@ -8,7 +8,7 @@ struct ForecastDays {
 @derive(std.Json)
 struct Forecast { daily: ForecastDays }
 
-fn forecast_day(raw: str, day: std.time.Date) -> Option<str> {
+fn forecast_units(raw: str, day: std.time.Date, fahrenheit: bool) -> Option<str> {
     let f = try { std.json.decode<Forecast>(raw)? } catch { _ => return .None }
     let days = f.daily
     let n = days.time.len()
@@ -19,16 +19,25 @@ fn forecast_day(raw: str, day: std.time.Date) -> Option<str> {
             let conditions = if code == 0 { "Clear" } else if code <= 3 { "Clouds" }
                 else if code <= 48 { "Fog" } else if code >= 95 { "Thunderstorms" }
                 else if (code >= 71 && code <= 77) || code >= 85 { "Snow" } else { "Rain" }
+            if fahrenheit {
+                let lo = days.temperature_2m_min[i] * 1.8 + 32.0
+                let hi = days.temperature_2m_max[i] * 1.8 + 32.0
+                return .Some("${conditions} · ${whole_degrees(lo)} to ${whole_degrees(hi)} °F · Open-Meteo")
+            }
             return .Some("${conditions} · ${days.temperature_2m_min[i]} to ${days.temperature_2m_max[i]} °C · Open-Meteo")
         }
     }
     .None
 }
 
+fn whole_degrees(n: f64) -> i64 {
+    if n >= 0.0 { (n + 0.5).to_i64() } else { (n - 0.5).to_i64() }
+}
+
 fn weather_report(day: std.time.Date) -> str needs { std.sys.Fs, std.sys.Env } {
     let .Some(dir) = data_dir() else { return "No data directory" }
     let raw = try { std.sys.Fs.read_text(std.path.join(dir, "forecast.json"))? } catch { _ => return "Get the forecast with bloodcal weather LATITUDE LONGITUDE" }
-    forecast_day(raw, day) ?? "No forecast for this date"
+    forecast_units(raw, day, read_prefs().fahrenheit) ?? "No forecast for this date"
 }
 
 fn weather_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -51,7 +60,7 @@ fn weather_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, 
     std.sys.timeout(mut cmd, 12000000000u64)
     let result = try { std.sys.Process.run(cmd)? } catch { _ => return 4 }
     if result.timed_out || !(result.status is .Code { code: 0 }) { return 4 }
-    let .Some(report) = forecast_day(result.stdout, today) else { return 4 }
+    let .Some(report) = forecast_units(result.stdout, today, read_prefs().fahrenheit) else { return 4 }
     if !ensure_data_dir(dir) { return 4 }
     try { std.sys.Fs.write_atomic(std.path.join(dir, "forecast.json"), std.bytes.of_str(result.stdout))? } catch { _ => return 4 }
     output("${report}\n")
@@ -61,6 +70,7 @@ fn weather_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, 
 test "forecasts check array lengths and date" {
     let day = std.time.parse_date("2026-12-23")?
     let raw = std.json.encode(Forecast { daily: ForecastDays { time: ["2026-12-23"], temperature_2m_min: [-1.0], temperature_2m_max: [8.0], weather_code: [73] } })
-    assert (forecast_day(raw, day) ?? "").contains("Snow")
-    assert forecast_day(raw, std.time.add_days(day, 1)).is_none()
+    assert (forecast_units(raw, day, true) ?? "").contains("30 to 46 °F")
+    assert (forecast_units(raw, day, false) ?? "").contains("Snow")
+    assert forecast_units(raw, std.time.add_days(day, 1), false).is_none()
 }

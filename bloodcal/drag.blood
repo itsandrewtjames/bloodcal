@@ -61,3 +61,35 @@ test "dragging preserves duration and refuses overnight truncation" {
     assert shifted.date.day == 24
     assert moved_event(e, day, 23).is_none()
 }
+
+fn resize_drag(ev: ui.DragEvent, i: u64, duration: i64, scale: f32) -> Option<Msg> {
+    if !view_drag_ended(ev) || scale <= 0.0 { return .None }
+    let steps = (std.f32.abs(ev.dy) * 4.0 / scale + 0.5).to_i64()
+    if steps == 0 { return .None }
+    let changed = duration + (if ev.dy < 0.0 { -15 } else { 15 }) * steps
+    .Some(.Resize(i, if changed < 15 { 15 } else { changed }))
+}
+
+fn preview_resize(mut s: State, i: u64, duration: i64) needs { std.sys.Process, std.sys.Env } {
+    if i >= s.events.len() { return }
+    let e = s.events[i]
+    if e.task || e.all_day || e.read_only || !e.segment_start.is_empty() || (e.remote && !e.can_edit) { return }
+    let end = minute_in_day(e.time) + duration
+    if end >= 1440 { s.notice = "Use the editor to extend the event past midnight."; return }
+    preview_drop(mut s, i, e.date, -1)
+    s.editor.end.set(clock_text(end))
+    s.notice = if s.single { "Review the new end time for this occurrence." } else { "Review the new end time." }
+}
+
+test "resize snaps to quarters using the current zoom and preserves a minimum duration" {
+    let ev = ui.DragEvent { kind: .End, x: 10.0, y: 25.0, dx: 0.0, start_x: 10.0, start_y: 1.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 80.0, h: 7.0 }, dy: 24.0 }
+    let .Some(.Resize(i, n)) = resize_drag(ev, 5, 60, 96.0) else { assert false; return }
+    assert i == 5 && n == 75
+    let .Some(.Resize(_, small)) = resize_drag(ui.DragEvent { dy: -96.0, ..ev }, 5, 60, 48.0) else { assert false; return }
+    assert small == 15
+}
+
+fn period_swipe(ev: ui.DragEvent) -> Option<Msg> {
+    if !(ev.kind is .End) || std.f32.abs(ev.dx) < 48.0 || std.f32.abs(ev.dx) < 2.0 * std.f32.abs(ev.dy) { return .None }
+    .Some(.Period(if ev.dx < 0.0 { 1 } else { -1 }))
+}

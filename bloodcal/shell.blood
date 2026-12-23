@@ -2,6 +2,9 @@ namespace bloodcal
 
 fn shortcuts(mut v: ui.View<Msg>) {
     let plain = ui.Mods {}
+    v.key(.Char { ch: 61 }, ui.Mods { cmd: true }, .Setting(25))
+    v.key(.Char { ch: 45 }, ui.Mods { cmd: true }, .Setting(24))
+    v.key(.Char { ch: 114 }, plain, .Panel("alerts"))
     v.key(.Left, plain, .Move(-1))
     v.key(.Right, plain, .Move(1))
     v.key(.Up, plain, .Move(-7))
@@ -88,12 +91,27 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.text("google-status", "Google · bloodcal google setup CLIENT.json then bloodcal google login", body)
             v.text("dav-status", "CalDAV and iCloud setup · bloodcal dav", body)
             v.text("feed-status", "WebCal · bloodcal subscribe NAME HTTPS_URL", body)
+            v.button_box("visibility", "Visible calendars", .Hug, .Hug, button, .Panel("visibility"))
+            v.button_box("outbox", "Pending changes", .Hug, .Hug, button, .Panel("outbox"))
             v.button_box("open-calendar", "Sync now", .Hug, .Hug, active, .SyncCalendars)
             v.button_box("toggle-connection", if s.linked { "Disconnect" } else { "Connect" }, .Hug, .Hug, button, .Link)
             if s.linked { v.button_box("invitations", "Invitations", .Hug, .Hug, button, .Panel("invitations")) }
+            if s.linked { v.button_box("updates", "Meeting updates (${s.changes.len()})", .Hug, .Hug, button, .Panel("changes")) }
             v.button_box("back", "Back to calendar", .Hug, .Hug, button, .Cancel)
+        } else if s.panel == "visibility" {
+            draw_calendars(s, mut v, heading, button, active, body)
+        } else if s.panel == "outbox" {
+            draw_outbox(s, mut v, heading, button, body)
+        } else if s.panel == "alerts" {
+            draw_alerts(s, mut v, heading, button, body)
+        } else if s.panel == "changes" {
+            v.scroll("updates", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                draw_changes(s, mut v, heading, button, body)
+            }
         } else if s.panel == "prefs" {
-            draw_preferences(s, mut v, heading, button, active, body)
+            v.scroll("prefs-body", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                draw_preferences(s, mut v, heading, button, active, body)
+            }
         } else if s.panel == "quick" {
             v.key(.Enter, ui.Mods {}, .Preview)
             v.text("heading", "Quick create", heading)
@@ -107,7 +125,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             draw_details(s, mut v)
         } else if s.panel == "help" {
             v.text("heading", "BloodCal shortcuts", heading)
-            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search all calendars", "I     Invitations", "G     Calendar connections and accounts", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
+            for line in ["1–5     Day, week, month, year, big year", "H / L     Previous or next period", "B / W     Previous or next day", "J / K     Next or previous event", "T     Today", "N     New event", "Q     Quick create", "O / Enter     Open event", "Backspace     Review deletion", "Ctrl + Enter     Save", "Ctrl + K     Commands", ",     Preferences", "F     Upcoming events", "X     Tasks", "/     Search all calendars", "I     Invitations", "R     Review or snooze reminders", "Ctrl + / −     Timeline zoom", "G     Calendar connections and accounts", "F5     Refresh", "F11     Fullscreen", "Esc     Back"] {
                 v.text(line, line, body)
             }
             v.button_box("close", "Back to calendar", .Hug, .Hug, active, .Cancel)
@@ -117,6 +135,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             shortcuts(mut v)
             v.row("toolbar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 v.text_box("month", heading_text(s), .Fill, .Hug, heading)
+                v.on_drag({ ev => period_swipe(ev) })
                 v.button_box("prev", "Prev", .Hug, .Hug, button, .Period(-1))
                 v.button_box("today", "Today", .Hug, .Hug, button, .Today)
                 v.button_box("next", "Next", .Hug, .Hug, button, .Period(1))
@@ -144,6 +163,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     v.button_box("open", view_event_label(e), .Fill, .Hug, button, .Open)
                 } else { v.text_box("empty", "No events", .Fill, .Hug, body) }
                 v.button_box("refresh", "Refresh", .Hug, .Hug, button, .Refresh)
+                if s.linked && !s.changes.is_empty() { v.button_box("changes", "Updates (${s.changes.len()})", .Hug, .Hug, active, .Panel("changes")) }
                 if s.unanswered > 0 { v.button_box("pending", "Invitations (${s.unanswered})", .Hug, .Hug, active, .Panel("invitations")) }
                 v.button_box("link", "Connections", .Hug, .Hug, if s.linked { active } else { button }, .Panel("connection"))
             }

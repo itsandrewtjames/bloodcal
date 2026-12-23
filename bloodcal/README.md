@@ -32,19 +32,29 @@ Run `./run-linux` after building. If you installed the launcher, run `bloodcal`.
 | Open, save, or go back | Enter, Ctrl+Enter, Esc |
 | Search, list upcoming events, or manage tasks | /, F, X |
 | Connections, show or hide accounts, sync | G, then C or Enter |
+| Review or snooze reminders | R |
+| Zoom the day and week timeline | Ctrl+= or Ctrl+− |
 | Commands or settings | Ctrl+K or comma |
 | Help, refresh, or fullscreen | F1, F5, F11 |
 
 Press Q and type `Team lunch tomorrow at 12pm`. Review the proposed event and save it. Drag a calendar item to preview a change before saving. For a repeating local item, open it to choose one occurrence, this and following occurrences, or the entire series.
 
-Use **I** for unanswered invitations. Search includes cached entries beyond the current year. Settings control the startup view, week length, duplicate meetings, completed tasks and reminders.
+Use **I** for unanswered invitations and **G** for meeting updates. Search includes cached entries beyond the current year. Settings control the startup view, first weekday, week length, timeline scale, second time zone, temperature units, duplicate meetings, completed tasks and reminders.
+
+Drag left or right across the date heading to change periods. In Day and Week, drag the bottom edge of a single-day timed event to preview a new end time in 15-minute increments. The handle appears on editable blocks at least 24 points high.
+
+Enter an IANA name such as `Asia/Tokyo` in the editor to convert a single timed entry to local time. Review the converted date and times before saving. A second clock in Day and Week shows the other zone for the selected date. The calendar stores the converted wall time.
 
 ## Local calendar and tasks
 
 ```sh
 bloodcal events create --title Review --date 2027-01-04 --start 09:00 --end 10:00 --repeat weekly --days MO,WE --count 6 --reminder 15
 bloodcal events list --from 2027-01-01 --to 2027-01-31 --json
-bloodcal tasks add "Prepare notes" --due 2027-01-04
+bloodcal events create --title Call --date 2027-01-05 --start 09:00 --end 09:30 --zone Asia/Tokyo
+bloodcal tasks list-create Research
+bloodcal tasks lists --json
+bloodcal tasks add "Prepare notes"
+bloodcal tasks add "Weekly review" --due 2027-01-04 --repeat weekly --count 4
 bloodcal agenda --days 7 --json
 bloodcal search "location: office" --json
 bloodcal export > calendar.ics
@@ -53,6 +63,12 @@ bloodcal --help
 ```
 
 Local storage lives in $XDG_DATA_HOME/bloodcal or ~/.local/share/bloodcal. Back up that directory before making bulk changes. Local event IDs persist across deletions. For a recurring local event, use --scope this or --scope following together with --occurrence and the startMs from the listing. Use --scope all for a whole series.
+
+Use `--list ID` to select a task list. Omitting the due date creates an undated local task. Completing a repeating local task advances it under its existing ID and keeps a separate completed occurrence. Deleting a local list moves its tasks into Local tasks.
+
+### Import an existing local database
+
+`bloodcal migrate omacal /absolute/path/to/omacal.db` uses the sqlite3 command in read-only mode. It imports supported on-device rows and lists. It skips previously imported identifiers, leaves the source alone and rejects unsupported records before saving. Connected accounts and credentials require separate setup. Supported inputs and limitations are listed in [PARITY.md](PARITY.md).
 
 ## Connect calendars
 
@@ -70,7 +86,13 @@ bloodcal calendars --json
 bloodcal tasks lists --json
 ```
 
-Choose one DAV account. Press **G** then **C** to include connected data. Hiding it leaves credentials intact. Use --calendar with a writable calendar ID for events or --list with a DAV list ID for tasks. Use the current sourceId for connected updates and responses. If the provider cannot confirm a write, sync and inspect the result before retrying.
+Repeat setup for each DAV account. Use `bloodcal dav status` to list the accounts and calendars. Press **G** then **C** to include connected data. Hiding it leaves credentials intact. Use --calendar with a writable calendar ID for events or --list with a DAV list ID for tasks. Use the current sourceId for connected updates and responses. If the provider cannot confirm a write, sync and inspect the result before retrying.
+
+### Pending changes
+
+Choose **Save on next sync** for a connected create or edit with guest notifications off. Confirmed Google responses also enter this queue and trigger background sync. **G → Pending changes** shows the queue and lets you remove individual entries. Removal cannot undo a request already submitted to a server.
+
+The sync process refreshes the accounts before submitting pending writes. A failed refresh leaves queued changes untouched. If a write may have reached the server, BloodCal marks it for review and skips it on subsequent syncs. Check the provider before resubmitting. Use `bloodcal outbox` to inspect queued changes, including event details. Use `bloodcal outbox remove ID` to drop an entry.
 
 **Credential storage** uses secret-tool with Secret Service when available. The fallback stores secrets as plaintext in owner-only files. The event cache also contains private data.
 
@@ -78,7 +100,7 @@ Choose one DAV account. Press **G** then **C** to include connected data. Hiding
 
 Run `bloodcal skill install` to link the packaged Codex skill under $CODEX_HOME/skills or ~/.codex/skills. Reinstalling the app refreshes the linked instructions. An existing unrelated skill is preserved.
 
-Run bloodcal tray for the menu. The window checks reminders every 30 seconds using notify-send. The optional systemd user units check reminders every minute and sync every ten minutes. They assume the default install location. To enable them, run
+Run bloodcal tray for the menu. The window checks reminders every 30 seconds using notify-send. Press **R** to snooze a recent reminder for 5, 15 or 60 minutes, or cancel a snooze. Use `bloodcal snooze local:ID MINUTES` for a local item. Running manual sync from the window requires setsid from util-linux. The optional systemd user units check reminders every minute and sync every ten minutes. They assume the default install location. To enable them, run
 
 ```sh
 systemctl --user daemon-reload
@@ -93,7 +115,7 @@ After building both executables, run the following from this directory.
 
 ```sh
 set -e
-for test in test-cli test-commands test-transfer test-reminders test-google test-dav test-desktop
+for test in test-cli test-commands test-transfer test-reminders test-google test-dav test-migrate test-desktop
 do
     ./"$test"
 done

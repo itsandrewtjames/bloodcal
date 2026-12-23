@@ -41,12 +41,25 @@ fn draw_list(s: State, mut v: ui.View<Msg>) {
             if s.panel == "tasks" { v.button_box("new-task", "New task", .Hug, .Hug, active, .NewTask) }
             v.button_box("close", "Calendar", .Hug, .Hug, button, .Cancel)
         }
+        if s.panel == "tasks" {
+            v.col("task-lists", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.button_box("all", "All lists", .Hug, .Hug, if s.task_filter.is_empty() { active } else { button }, .SelectTaskList(""))
+                for item in s.task_lists {
+                    v.button_box("list-${item.id}", item.name.clone(), .Hug, .Hug, if s.task_filter == item.id { active } else { button }, .SelectTaskList(item.id.clone()))
+                }
+                v.text_field("new-list-name", "New list name", s.task_list_edit, ui.FieldSpec { style: field }, { move c => Msg.TaskListName(move c) })
+                v.button_box("create-list", "Create list", .Hug, .Hug, button, .CreateTaskList)
+                if !s.task_filter.is_empty() && s.task_filter != "local" {
+                    v.button_box("delete-list", "Delete list and move tasks to Local tasks", .Hug, .Hug, button, .DeleteTaskList)
+                }
+            }
+        }
         if s.panel == "search" {
             v.text_field("query", "Search events", s.query, ui.FieldSpec { style: field }, { move c => Msg.Query(move c) })
         }
         let matches = 0u64
         for e in s.events {
-            if list_includes(e, s.panel, s.query.value) { matches += 1 }
+            if list_includes(e, s.panel, s.query.value) && (s.panel != "tasks" || s.task_filter.is_empty() || (!e.remote && task_list_id(e) == s.task_filter)) { matches += 1 }
         }
         v.text("count", if matches == 1 { "1 result" } else { "${matches} results" }, muted)
         v.scroll("list-results", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
@@ -59,9 +72,9 @@ fn draw_list(s: State, mut v: ui.View<Msg>) {
             let has_previous = false
             for i in 0..s.events.len() {
                 let e = s.events[i]
-                if list_includes(e, s.panel, s.query.value) {
+                if list_includes(e, s.panel, s.query.value) && (s.panel != "tasks" || s.task_filter.is_empty() || (!e.remote && task_list_id(e) == s.task_filter)) {
                     if !has_previous || !bloodcal.calendar.same_day(previous, e.date) {
-                        if e.remote && e.task && day_no(e.date) == 0 { v.text("undated", "No due date", section) }
+                        if e.task && (e.undated || (e.remote && day_no(e.date) == 0)) { v.text("undated", "No due date", section) }
                         else { v.button_box("date-${i}", "${std.time.weekday_long(std.time.weekday(e.date))}, ${std.time.month_long(e.date.month)} ${e.date.day.to_i64()}, ${e.date.year}", .Fill, .Hug, section, .Pick(e.date)) }
                         previous = e.date
                         has_previous = true

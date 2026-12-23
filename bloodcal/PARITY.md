@@ -1,26 +1,26 @@
 # OmaCal 6.20.0 feature coverage
 
-BloodCal runs independently on Linux. **Full parity remains open.** This checklist distinguishes software implemented here from workflows verified with a live provider. The previous hybrid branch remains available for reference.
+**Full parity remains open.** This Linux build runs without an OmaCal installation. The previous hybrid branch is preserved separately. Calendar and account code is Blood. The existing C graphics and tray bindings, shaders, shell launcher, system utilities and optional QML bar widget are still part of the distribution.
 
-| Area | Working in this branch | Remaining differences or checks |
+| Area | Implemented in BloodCal | Remaining differences and verification |
 | --- | --- | --- |
-| Calendar | Day, week, month, year, big year, 90-day list, search, command palette, quick entry and drag preview | Resize handles, gesture and zoom behavior, custom week starts and a second time zone |
-| Events | Multi-day spans, local exceptions, daily, weekday, weekly, monthly and yearly patterns, intervals, selected weekdays, counts and end dates | Full recurrence grammar and time-zone editing |
-| Series changes | Local single, following and entire series edits, Google instance edits | Google series splitting, edits to complex or recurring DAV objects |
-| Tasks | Local tasks, completion, timed and date-only entries, CalDAV VTODO and writable list destinations | Multiple named local lists, undated local tasks and automatic advancement of remote repeating tasks |
-| Google | Desktop OAuth with PKCE, selected calendars, paging, offline cache, conditional writes, guests, Meet creation and replies | Requires a desktop client JSON. Sync covers roughly one year back and two ahead. Live consent, invitations, conference creation and writes still need verification |
-| DAV | One CalDAV or iCloud account, discovery, sync, conditional event and task writes, IANA time conversion | Multiple DAV accounts, server-specific scheduling, real iCloud and production DAV interoperability |
-| Invitations | Unanswered Google count and inbox, attendee details, meeting links and confirmation before responding | Change history, reschedules, cancellations, decline tracking, persistent invitation notifications and background replies |
-| Files and feeds | Local ICS import and export, read-only HTTPS WebCal, UTC and named zones on simple items | Unsupported rules, custom zones and files combining zoned dates with recurrence can be rejected. Check a feed before relying on it |
-| Reminders | Local notifications while open, optional user timer, five-minute catch-up, retry and duplicate suppression | Snoozing, provider alarms and longer offline recovery |
-| Sync | Cached reads, explicit sync, optional timer and stale revision checks | A durable offline write queue, automatic conflict resolution and nonblocking sync in the window |
-| Desktop | EGL/GLES, themes, tray, optional Omarchy upcoming events widget, cached weather in Celsius | Widget task list and full popup, weather settings, macOS, update distribution and package integration |
-| CLI | Opt-in Codex skill, local JSON commands, provider IDs for writes, RSVP, tasks and feed management | Original command and JSON compatibility, automatic agent skill installation across multiple tools and migration from existing databases |
+| Calendar | Five views, 90-day list, search, command palette, quick entry, drag preview, timed resize, timeline zoom, swipe on the date heading, configurable week starts and a second clock | Trackpad and gesture coverage, exact layout and keyboard behavior, zoom outside Day and Week. The second clock uses the selected date across the week |
+| Events | Multi-day spans, local exceptions, daily, weekday, weekly, monthly and yearly patterns, intervals, selected weekdays, counts, end dates and single-event time-zone conversion | Full recurrence grammar and a persistent per-event source zone. Converted entries use local wall time |
+| Series changes | Local single, following and entire series changes, Google instance edits | Google series splitting and complex recurring DAV changes |
+| Tasks | Named local lists, undated, timed, date-only and recurring local tasks with completion history. CalDAV VTODO and writable list destinations. Completion advances simple recurring DAV tasks using one conditional write | DAV advancement excludes exceptions and BYDAY and leaves no separate remote archive for previous occurrences. Advanced priority and scheduling behavior remain incomplete |
+| Google | Desktop OAuth with PKCE, selected calendars, paging, offline cache, conditional writes, guests, Meet creation and responses | Requires a desktop client JSON. Sync covers roughly one year back and two ahead. Live consent, invitations, conference creation and writes need provider verification |
+| DAV | Multiple CalDAV and iCloud accounts, legacy single-account cache loading, discovery, sync, conditional event and task writes, IANA time conversion | Server-specific scheduling, account management, real iCloud and production DAV interoperability |
+| Invitations | Unanswered Google inbox, attendee details, meeting links, change history, reschedule and cancellation records, guest declines, dismissals, desktop notices and queued replies | Provider-specific edge cases and validation of real delivery, reschedules and attendee status |
+| Files and feeds | Local ICS import and export, read-only HTTPS WebCal, display alarms and mixed files with finite zoned series. Where daylight saving shifts an occurrence, import may create separate entries | Zoned recurrence requires a UID and a bounded series within 4,096 occurrences and about 100 years. Custom zone definitions, advanced exceptions and unsupported rules can reject a file |
+| Reminders | Notifications while open, optional user timer, five-minute catch-up, retry, duplicate suppression, persistent snoozing, Google popup leads and relative DAV display alarms | Multiple simultaneous alarm definitions, extended offline recovery and full alarm action support |
+| Sync | Cached reads, background manual refresh, optional timer, per-calendar visibility and a persistent queue for connected creates, edits and RSVPs | A failed refresh delays the queue. Unconfirmed submissions stop for review. No automatic conflict merging or queued deletes. Direct saves can still block |
+| Desktop | EGL/GLES, themes, tray, optional Omarchy upcoming events widget, cached weather with Celsius and Fahrenheit | Full widget popup and task list, macOS, updater, distribution packaging |
+| CLI and migration | Opt-in Codex skill, local JSON commands, provider IDs, RSVP, tasks, feeds, outbox and a read-only importer for supported on-device database records | Exact command and JSON compatibility, multi-agent setup and full database transfer. The importer rejects unsupported data such as timed recurrences and guest-bearing events. It does not import credentials |
 
 ## Evidence
 
-- The native build runs the Blood test suite. The command suites exercise stable identifiers, recurrence splitting, corrupted storage, transfer and cache preservation.
-- The Google suite uses a real loopback callback with a test browser, keyring and HTTP responses. It checks successful and failed sync, write notification parameters, responses and logout. It sends nothing to Google.
-- The DAV suite uses a local HTTP server to test authentication, discovery, timezone conversion, task completion and conditional writes. It exercises the compiled CLI and rejects a stale delete.
-- The isolated desktop suite checks the native window and tray with failing substitutes for the old engine and OmaCal. It does not exercise every control.
-- The [M1 Max measurements](PROFILE.md) cover a local month calendar. They exclude active accounts, tray, widget, reminders running in a separate process and background sync.
+- The integrated Linux build runs Blood tests. Eight executable suites cover the CLI, calendar commands, transfer, reminders, Google, DAV, migration and desktop.
+- Google tests use a real local callback with simulated browser, keyring, notifications and HTTP endpoints. The queue test loses a response after submission and verifies that the next sync does not submit a duplicate.
+- DAV tests exercise a local HTTP server, separate accounts, migration, time zones, completion and stale writes. The migration suite uses a synthetic SQLite database.
+- The desktop suite blocks the old engine and OmaCal. It opens the native window and tray, creates an event and opens another panel while a delayed feed is still syncing. The suite does not cover every control.
+- The [M1 Max profile](PROFILE.md) measures a local month calendar. It excludes active accounts, optional tray, widget and background sync.

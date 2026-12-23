@@ -38,6 +38,36 @@ with tempfile.TemporaryDirectory() as directory:
     assert call("search", "pay")["tasks"][0]["summary"] == "Pay bill"
     assert call("calendars")[0]["name"] == "Local"
     assert call("doctor")["local"]
+    named = call("tasks", "list-create", "Home")
+    assert named["name"] == "Home"
+    call("tasks", "list-create", "home", status=2)
+    undated = call("tasks", "add", "Water plants", "--list", named["id"])
+    assert undated["due"] == "" and undated["list"] == "Home", undated
+    assert call("tasks", "--list", named["id"])[0]["id"] == undated["id"]
+    call("tasks", "edit", str(undated["id"]), "--due", "2027-01-05", "--at", "10:30")
+    call("tasks", "edit", str(undated["id"]), "--due", "none")
+    call("events", "create", "--title", "Unrelated", "--date", "2026-12-24", "--all-day")
+    assert any(x["id"] == named["id"] for x in call("tasks", "lists"))
+    call("tasks", "list-delete", named["id"])
+    moved = call("tasks", "--list", "local")
+    assert any(x["id"] == undated["id"] and x["due"] == "" for x in moved)
+    call("tasks", "list-delete", "local", status=2)
+    call("tasks", "add", "Invalid time", "--at", "12:00", status=2)
+    recurring = call("tasks", "add", "Weekly review", "--due", "2026-12-21",
+                     "--repeat", "weekly", "--days", "MO,WE", "--count", "3")
+    call("tasks", "done", str(recurring["id"]))
+    active = next(x for x in call("tasks") if x["id"] == recurring["id"])
+    assert active["due"] == "2026-12-23" and active["repeats"], active
+    call("tasks", "done", str(recurring["id"]))
+    active = next(x for x in call("tasks") if x["id"] == recurring["id"])
+    assert active["due"] == "2026-12-28", active
+    call("tasks", "done", str(recurring["id"]))
+    assert not any(x["id"] == recurring["id"] for x in call("tasks"))
+    assert sum(x["completed"] and x["summary"] == "Weekly review" for x in call("tasks", "--all")) == 3
+    call("tasks", "add", "Invalid repeat", "--repeat", "daily", status=2)
+    replacement = call("tasks", "list-create", "Home")
+    assert replacement["id"] != named["id"]
+
     call("agenda", "--days", "0", status=2)
     call("events", "create", "--title", "Invalid", "--date", "2026-02-30", "--all-day", status=2)
     call("events", "create", "--title", "Invalid", "--date", "2026-12-23", "--all-day", "--guest", "a@b", status=2)
@@ -65,5 +95,12 @@ with tempfile.TemporaryDirectory() as directory:
          "--occurrence",str(series_rows[2]["startMs"]))
     assert [r["title"] for r in overnight()] == ["Overnight","Overnight","Later","Later"], overnight()
     assert overnight()[-1]["endDate"] == "2027-01-07", overnight()
+    env["TZ"] = "UTC"
+    zoned = call("events","create","--title","Tokyo","--date","2027-01-04",
+                 "--start","08:30","--end","10:30","--zone","Asia/Tokyo")
+    assert (zoned["date"],zoned["time"],zoned["endDate"],zoned["endTime"]) == (
+        "2027-01-03","23:30","2027-01-04","01:30"), zoned
+    call("events","create","--title","Invalid","--date","2027-03-14","--start","02:30",
+         "--end","03:30","--zone","America/New_York",status=2)
 print("Local command smoke tests passed")
 PY

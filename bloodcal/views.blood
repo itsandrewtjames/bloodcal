@@ -140,7 +140,7 @@ fn view_timeline_base(blocks: Vec<ViewBlock>, first: std.time.Date, days: u64, n
     base
 }
 
-fn view_timeline_drop(ev: ui.DragEvent, index: u64, first: std.time.Date, col: u64, days: u64, lane: u64, lanes: u64, start: i64, base: i64) -> Option<Msg> {
+fn view_timeline_drop(ev: ui.DragEvent, index: u64, first: std.time.Date, col: u64, days: u64, lane: u64, lanes: u64, start: i64, base: i64, scale: f32) -> Option<Msg> {
     if !view_drag_ended(ev) { return view_drag_click(ev, index) }
     let lane_step = ev.rect.w + 2.0
     let day_step = ev.rect.w * lanes.to_f32() + 2.0 * (lanes - 1).to_f32() + 4.0
@@ -148,10 +148,10 @@ fn view_timeline_drop(ev: ui.DragEvent, index: u64, first: std.time.Date, col: u
     let left = ev.rect.x - lane.to_f32() * lane_step - col.to_f32() * day_step
     let x = (ev.x - left) / day_step
     if x < 0.0 || x >= days.to_f32() { return .None }
-    let position = view_timeline_minute(start, base).to_f32() + ev.dy / 0.8
+    let position = view_timeline_minute(start, base).to_f32() + ev.dy * 60.0 / scale
     if position < 0.0 || position >= 1440.0 { return .None }
-    let delta = if ev.dy >= 0.0 { (ev.dy / 48.0 + 0.5).to_i64() }
-        else { -((-ev.dy / 48.0 + 0.5).to_i64()) }
+    let delta = if ev.dy >= 0.0 { (ev.dy / scale + 0.5).to_i64() }
+        else { -((-ev.dy / scale + 0.5).to_i64()) }
     let target_col = x.to_u64()
     let hour = start / 60 + delta
     if hour < 0 || hour >= 24 { return .None }
@@ -163,7 +163,7 @@ fn draw_month(s: State, mut v: ui.View<Msg>) {
     let label = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 12.0 }, text_align: .Some(.Center) })
     let more = v.style(ui.Style { bg: .Some(s.theme.surface), color: .Some(s.theme.accent), font: ui.Font { size_pt: 11.0 }, pad: ui.Insets.all(2.0) })
     let capacity = if v.height() >= 900.0 { 5u64 } else if v.height() >= 770.0 { 3u64 } else if v.height() >= 660.0 { 2u64 } else { 1u64 }
-    let start = bloodcal.calendar.grid_start(s.day)
+    let start = month_grid(s.day, s.prefs.week_start)
     let row_height = if v.height() > 260.0 { (v.height() - 220.0) / 6.0 } else { 45.0 }
     v.col("month-grid", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         v.row("weekdays", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
@@ -221,7 +221,9 @@ test "week follows the selected day, including across years" {
 }
 
 fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
-    let first = if days == 1 || s.prefs.rolling || days < 7 { s.day } else { week_start(s.day) }
+    let first = if days == 1 || s.prefs.rolling || days < 7 { s.day } else { aligned_week(s.day, s.prefs.week_start) }
+    let scale = s.prefs.hour_height.to_f32()
+    let gutter = if s.zone_labels.len() == 24 { 108.0 } else { 54.0 }
     let muted = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 11.0 }, text_align: .Some(.Center) })
     let current = v.style(ui.Style { color: .Some(s.theme.accent), font: ui.Font { size_pt: 11.0 }, text_align: .Some(.Center) })
     let rule = v.style(ui.Style { bg: .Some(s.theme.border) })
@@ -230,8 +232,9 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
     let base = view_timeline_base(blocks, first, days, s.now, s.minute)
     let background = v.style(ui.Style { bg: .Some(s.theme.surface), border: .Some(s.theme.border), border_w: 0.5 })
     v.col("time-grid", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+        if s.zone_labels.len() == 24 { v.text("other-zone", "Local · ${s.prefs.second_zone} on ${std.time.format_date(s.day)}", muted) }
         v.row("dates", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-            v.text_box("zone", "Date", .Fixed { pt: 54.0 }, .Hug, muted)
+            v.text_box("zone", "Date", .Fixed { pt: gutter }, .Hug, muted)
             for col in 0..days {
                 let d = std.time.add_days(first, col.to_i64())
                 let ds = view_date_style(s, mut v, d, true)
@@ -239,7 +242,7 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
             }
         }
         v.row("all-day", ui.Box { w: .Fill, gap: 4.0, align: .Start }) { mut v =>
-            v.text_box("all-day-label", "All day", .Fixed { pt: 54.0 }, .Hug, muted)
+            v.text_box("all-day-label", "All day", .Fixed { pt: gutter }, .Hug, muted)
             for col in 0..days {
                 let d = std.time.add_days(first, col.to_i64())
                 v.col("all-day-${col}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
@@ -256,14 +259,15 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
         }
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule })
         v.scroll("hours", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            v.stack("timeline", ui.Box { w: .Fill, h: .Fixed { pt: 1152.0 } }) { mut v =>
+            v.stack("timeline", ui.Box { w: .Fill, h: .Fixed { pt: (24.0 * scale) } }) { mut v =>
                 v.col("grid", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     for row in 0..24u64 {
                         let hour = (row + (base / 60).to_u64()) % 24
-                        v.row("hour-${hour}", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: 4.0 }) { mut v =>
+                        v.row("hour-${hour}", ui.Box { w: .Fill, h: .Fixed { pt: scale }, gap: 4.0 }) { mut v =>
                             let label = if hour == 0 { "00:00" } else if hour < 10 { "0${hour}:00" } else { "${hour}:00" }
                             let is_now = s.minute >= 0 && s.minute / 60 == hour.to_i64()
-                            v.text_box("label", label, .Fixed { pt: 54.0 }, .Fill, if is_now { current } else { muted })
+                            let both = if s.zone_labels.len() == 24 { "${label}   ${s.zone_labels[hour]}" } else { label.clone() }
+                            v.text_box("label", both, .Fixed { pt: gutter }, .Fill, if is_now { current } else { muted })
                             for col in 0..days {
                                 v.rect("day-${col}", ui.Box { w: .Fill, h: .Fill, style: background })
                             }
@@ -274,11 +278,11 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
                     let date = std.time.add_days(first, col.to_i64())
                     if bloodcal.calendar.same_day(date, s.now) && s.minute >= 0 && s.minute < 1440 {
                         v.row("marker-row-${col}", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                            v.spacer("gutter", .Fixed { pt: 54.0 }, .Hug)
+                            v.spacer("gutter", .Fixed { pt: gutter }, .Hug)
                             for c in 0..days {
                                 v.col("marker-day-${c}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                                     if c == col {
-                                        v.spacer("offset", .Fill, .Fixed { pt: view_timeline_minute(s.minute, base).to_f32() * 0.8 })
+                                        v.spacer("offset", .Fill, .Fixed { pt: view_timeline_minute(s.minute, base).to_f32() * scale / 60.0 })
                                         v.rect("now", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: marker })
                                     }
                                 }
@@ -287,7 +291,7 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
                     }
                 }
                 v.row("events", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                    v.spacer("gutter", .Fixed { pt: 54.0 }, .Hug)
+                    v.spacer("gutter", .Fixed { pt: gutter }, .Hug)
                     for col in 0..days {
                         let lanes = view_lanes(blocks, col)
                         v.row("day-${col}", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
@@ -296,15 +300,20 @@ fn draw_time_grid(s: State, mut v: ui.View<Msg>, days: u64) {
                                     let bottom = 0.0
                                     for block in blocks {
                                         if block.col == col && block.lane == lane {
-                                            let offset = view_timeline_minute(block.start, base).to_f32() * 0.8
-                                            let duration = (block.end - block.start).to_f32() * 0.8
-                                            let height = if offset + duration > 1152.0 { 1152.0 - offset } else { duration }
+                                            let offset = view_timeline_minute(block.start, base).to_f32() * scale / 60.0
+                                            let duration = (block.end - block.start).to_f32() * scale / 60.0
+                                            let height = if offset + duration > (24.0 * scale) { (24.0 * scale) - offset } else { duration }
                                             if offset > bottom { v.spacer("gap-${block.index}", .Fill, .Fixed { pt: offset - bottom }) }
                                             let e = s.events[block.index]
                                             let es = view_event_style(mut v, e, s.theme)
                                             let label = if e.end_time.is_empty() { view_event_label(e) } else { "${e.time}–${e.end_time}  ${e.title}" }
-                                            v.button_box("event-${block.index}", label, .Fill, .Fixed { pt: height }, es, .Edit(block.index))
-                                            v.on_drag({ ev => view_timeline_drop(ev, block.index, first, col, days, lane, lanes, block.start, base) })
+                                            let handle = if height >= 24.0 && !e.read_only && !e.task && span_days(e) == 0 && e.segment_start.is_empty() { 7.0 } else { 0.0 }
+                                            v.button_box("event-${block.index}", label, .Fill, .Fixed { pt: height - handle }, es, .Edit(block.index))
+                                            v.on_drag({ ev => view_timeline_drop(ev, block.index, first, col, days, lane, lanes, block.start, base, scale) })
+                                            if handle > 0.0 {
+                                                v.rect("resize-${block.index}", ui.Box { w: .Fill, h: .Fixed { pt: handle }, style: rule })
+                                                v.on_drag({ ev => resize_drag(ev, block.index, block.end - block.start, scale) })
+                                            }
                                             bottom = offset + height
                                         }
                                     }
@@ -328,7 +337,7 @@ fn draw_year(s: State, mut v: ui.View<Msg>) {
                 for col in 0..4u64 {
                     let index = row * 4 + col
                     let first = std.time.add_months(jan, index.to_i64())
-                    let start = bloodcal.calendar.grid_start(first)
+                    let start = month_grid(first, s.prefs.week_start)
                     let bg = v.style(ui.Style { bg: .Some(s.theme.surface), border: .Some(s.theme.border), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(5.0) })
                     v.col("month-${index}", ui.Box { w: .Fill, gap: 3.0, style: bg }) { mut v =>
                         v.text_box("name", std.time.month_long(first.month), .Fill, .Hug, title)
@@ -360,7 +369,7 @@ fn draw_year(s: State, mut v: ui.View<Msg>) {
 
 fn draw_big_year(s: State, mut v: ui.View<Msg>) {
     let jan = std.time.add_months(std.time.add_days(s.day, 1 - s.day.day.to_i64()), 1 - s.day.month.to_i64())
-    let start = bloodcal.calendar.grid_start(jan)
+    let start = month_grid(jan, s.prefs.week_start)
     let small = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 10.0 }, text_align: .Some(.Center) })
     let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 13.0 } })
     v.col("ribbon", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
@@ -441,7 +450,7 @@ test "drag targets resolve month dates and timed slots" {
         kind: .End, rect: ui.Rect { x: 110.0, y: 500.0, w: 90.0, h: 22.0 },
         x: 220.0, y: 545.0, start_x: 120.0, start_y: 505.0, dx: 100.0, dy: 40.0,
     }
-    let .Some(.Drop(j, day, target)) = view_timeline_drop(timed, 4, first, 1, 7, 0, 1, 540, 360) else { assert false; return }
+    let .Some(.Drop(j, day, target)) = view_timeline_drop(timed, 4, first, 1, 7, 0, 1, 540, 360, 48.0) else { assert false; return }
     assert j == 4
     assert std.time.format_date(day) == "2026-12-30"
     assert target == 10

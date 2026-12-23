@@ -38,7 +38,8 @@ fn widget_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, s
     let .Some(local) = load_events(std.path.join(dir, "events.json")) else { return 1 }
     let rows = local.clone()
     for e in subscribed_events(dir) { rows.push(e.clone()) }
-    if read_prefs().connected {
+    let prefs = read_prefs()
+    if prefs.connected {
         for e in provider_rows() { rows.push(e.clone()) }
     }
     let now = reminder_now()
@@ -48,7 +49,7 @@ fn widget_cli(args: Vec<str>, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, s
     order_events(mut upcoming)
     let result = Vec.new<WidgetEvent>()
     for e in upcoming {
-        if e.task || widget_end(e) <= now { continue }
+        if prefs.hidden.contains(e.calendar_key) || e.task || widget_end(e) <= now { continue }
         let start = day_no(e.date) * 1440 + (if e.all_day { 0 } else { widget_minutes(e.time) })
         result.push(WidgetEvent {
             title: e.title.clone(), date: std.time.format_date(e.date), time: e.time.clone(),

@@ -9,6 +9,7 @@ pub struct Event {
     days: str = ""
     count: str = ""
     all_day: bool = false
+    calendar_key: str = ""
     calendar: str = ""
     color: str = ""
     id: str = ""
@@ -18,6 +19,8 @@ pub struct Event {
     until: str = ""
     reminder: str = ""
     task: bool = false
+    task_list: str = ""
+    undated: bool = false
     done: bool = false
     excluded: str = ""
     local_id: u64 = 0
@@ -52,13 +55,15 @@ struct StoredEvent {
     until: str = ""
     reminder: str = ""
     task: bool = false
+    task_list: str = ""
+    undated: bool = false
     done: bool = false
     excluded: str = ""
     local_id: u64 = 0
 }
 
 @derive(std.Json)
-struct StoredEvents { events: Vec<StoredEvent>, next_id: u64 = 0 }
+struct StoredEvents { events: Vec<StoredEvent>, next_id: u64 = 0, task_lists: Vec<TaskList> = [], next_list_id: u64 = 1 }
 
 fn data_dir() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
@@ -120,33 +125,42 @@ fn read_stored(path: str) -> Option<StoredEvents> needs { std.sys.Fs, std.sys.St
     .Some(stored)
 }
 
+fn event_from_storage(row: StoredEvent) -> Option<Event> {
+    let .Some(event) = parse_event(row.date, row.title, row.time) else {
+        return .None
+    }
+    event.end_date = row.end_date.clone()
+    event.guests = row.guests.clone()
+    event.every = row.every.clone()
+    event.days = row.days.clone()
+    event.count = row.count.clone()
+    event.end_time = row.end_time.clone()
+    event.all_day = row.all_day
+    event.calendar = row.calendar.clone()
+    event.color = row.color.clone()
+    event.id = row.id.clone()
+    event.location = row.location.clone()
+    event.notes = row.notes.clone()
+    event.repeat = row.repeat.clone()
+    event.until = row.until.clone()
+    event.reminder = row.reminder.clone()
+    event.task_list = row.task_list.clone()
+    event.undated = row.undated
+    event.task = row.task
+    event.done = row.done
+    event.excluded = row.excluded.clone()
+    event.local_id = row.local_id
+    .Some(event)
+}
+
 fn load_events(path: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(stored) = read_stored(path) else { return .None }
     let events = Vec.new<Event>()
     for row in stored.events {
-        let .Some(event) = parse_event(row.date, row.title, row.time) else {
+        let .Some(event) = event_from_storage(row) else {
             std.sys.Stdio.eprintln("Invalid event in storage. Changes were not saved.")
             return .None
         }
-        event.end_date = row.end_date.clone()
-        event.guests = row.guests.clone()
-        event.every = row.every.clone()
-        event.days = row.days.clone()
-        event.count = row.count.clone()
-        event.end_time = row.end_time.clone()
-        event.all_day = row.all_day
-        event.calendar = row.calendar.clone()
-        event.color = row.color.clone()
-        event.id = row.id.clone()
-        event.location = row.location.clone()
-        event.notes = row.notes.clone()
-        event.repeat = row.repeat.clone()
-        event.until = row.until.clone()
-        event.reminder = row.reminder.clone()
-        event.task = row.task
-        event.done = row.done
-        event.excluded = row.excluded.clone()
-        event.local_id = row.local_id
         event.source = events.len()
         events.push(event)
     }
@@ -172,6 +186,7 @@ fn stored_rows(events: Vec<Event>) -> Vec<StoredEvent> {
             repeat: event.repeat.clone(),
             until: event.until.clone(),
             reminder: event.reminder.clone(),
+            task_list: event.task_list.clone(), undated: event.undated,
             task: event.task,
             done: event.done,
             excluded: event.excluded.clone(), local_id: event.local_id })
@@ -199,6 +214,11 @@ fn save_events(path: str, events: Vec<Event>) -> bool needs { std.sys.Fs, std.sy
     let prepared = events.clone()
     for i in 0..prepared.len() {
         if prepared[i].read_only || prepared[i].remote || prepared[i].id.starts_with("omacal:") { return false }
+        if prepared[i].task && !prepared[i].task_list.is_empty() {
+            let found = false
+            for item in previous.task_lists { if item.id == prepared[i].task_list { found = true; break } }
+            if !found { return false }
+        }
         let id = prepared[i].local_id
         if id == 0 { continue }
         if id >= LOCAL_ID_LIMIT || seen.contains(id) { return false }
@@ -215,7 +235,7 @@ fn save_events(path: str, events: Vec<Event>) -> bool needs { std.sys.Fs, std.sy
             next += 1
         }
     }
-    let json = std.json.encode(StoredEvents { events: stored_rows(prepared), next_id: next })
+    let json = std.json.encode(StoredEvents { events: stored_rows(prepared), next_id: next, task_lists: previous.task_lists, next_list_id: previous.next_list_id })
     let ok = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?; true } catch { _ => false }
     if !ok { std.sys.Stdio.eprintln("Could not save event storage.") }
     ok
@@ -297,10 +317,11 @@ fn startup() -> Launch needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys
         list_events(events)
         return .Exit(0)
     }
+    if args[0] == "migrate" { return .Exit(migrate_cli(args, dir)) }
     if args[0] == "widget" { return .Exit(widget_cli(args, dir)) }
     if args[0] == "google" { return .Exit(google_cli(args)) }
     if args[0] == "dav" { return .Exit(dav_cli(args)) }
-    if args[0] == "sync" && args.len() == 1 { return .Exit(sync_calendars(dir)) }
+    if args[0] == "sync" && args.len() == 1 { return .Exit(locked_sync(dir)) }
     if args[0] == "remind" && args.len() == 1 { return .Exit(remind_once(dir)) }
     if args[0] == "weather" { return .Exit(weather_cli(args, dir)) }
     if args[0] == "subscriptions" || args[0] == "subscribe" || args[0] == "unsubscribe" || args[0] == "sync" {

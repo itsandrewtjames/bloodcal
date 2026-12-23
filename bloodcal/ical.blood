@@ -162,6 +162,11 @@ fn decode_ics(input: str) -> Option<Vec<Event>> {
     let item = IcsItem {}
     let seen = Vec.new<str>()
     let state = 0u64
+    let alarm = false
+    let alarm_seen = false
+    let alarm_trigger = ""
+    let alarm_action = ""
+    let alarm_description = false
     for line in normalized.lines() {
         if line.is_empty() { continue }
         if state == 0 {
@@ -175,6 +180,11 @@ fn decode_ics(input: str) -> Option<Vec<Event>> {
             if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" {
                 item = IcsItem { task: line == "BEGIN:VTODO" }
                 seen.clear()
+                alarm = false
+                alarm_seen = false
+                alarm_trigger = ""
+                alarm_action = ""
+                alarm_description = false
                 state = if item.task { 3 } else { 2 }
                 continue
             }
@@ -185,6 +195,35 @@ fn decode_ics(input: str) -> Option<Vec<Event>> {
             if parts[0] == "VERSION" && parts[1] != "2.0" { return .None }
             if parts[0] == "CALSCALE" && parts[1] != "GREGORIAN" { return .None }
             if parts[0] == "METHOD" && parts[1] != "PUBLISH" { return .None }
+            continue
+        }
+        if line == "BEGIN:VALARM" {
+            if alarm || alarm_seen { return .None }
+            alarm = true
+            alarm_seen = true
+            continue
+        }
+        if alarm {
+            if line == "END:VALARM" {
+                if alarm_trigger.is_empty() || alarm_action != "DISPLAY" { return .None }
+                if !item.reminder.is_empty() && item.reminder != alarm_trigger { return .None }
+                item.reminder = alarm_trigger.clone()
+                alarm = false
+                continue
+            }
+            let key = dav_key(line)
+            let value = dav_value(line)
+            if key == "TRIGGER" {
+                if !alarm_trigger.is_empty() { return .None }
+                let .Some(minutes) = dav_alarm_minutes(line) else { return .None }
+                alarm_trigger = minutes
+            } else if key == "ACTION" {
+                if !alarm_action.is_empty() { return .None }
+                alarm_action = value
+            } else if key == "DESCRIPTION" {
+                if alarm_description { return .None }
+                alarm_description = true
+            } else { return .None }
             continue
         }
         if (state == 2 && line == "END:VEVENT") || (state == 3 && line == "END:VTODO") {
@@ -287,7 +326,7 @@ fn encode_ics(rows: Vec<Event>) -> str {
         if !e.notes.is_empty() { lines.push("DESCRIPTION:${ics_escape(e.notes)}") }
         if !e.calendar.is_empty() { lines.push("X-BLOODCAL-CALENDAR:${ics_escape(e.calendar)}") }
         if !e.color.is_empty() { lines.push("X-BLOODCAL-COLOR:${ics_escape(e.color)}") }
-        if !e.reminder.is_empty() { lines.push("X-BLOODCAL-REMINDER:${ics_escape(e.reminder)}") }
+
         if !e.excluded.is_empty() { lines.push("X-BLOODCAL-EXCLUDED:${ics_escape(e.excluded)}") }
         if !e.repeat.is_empty() {
             let freq = match e.repeat {
@@ -304,6 +343,15 @@ fn encode_ics(rows: Vec<Event>) -> str {
                 else if !e.days.is_empty() { extra.push(";BYDAY=${e.days}") }
                 lines.push("RRULE:FREQ=${freq}${extra}${until}")
             }
+        }
+        if !e.reminder.is_empty() {
+            if dav_alarm_trigger(e.reminder) is .Some(trigger) {
+                lines.push("BEGIN:VALARM")
+                lines.push("ACTION:DISPLAY")
+                lines.push("DESCRIPTION:${ics_escape(e.title)}")
+                lines.push(trigger)
+                lines.push("END:VALARM")
+            } else { lines.push("X-BLOODCAL-REMINDER:${ics_escape(e.reminder)}") }
         }
         lines.push(if e.task { "END:VTODO" } else { "END:VEVENT" })
     }
@@ -388,17 +436,167 @@ test "calendar transfer preserves multi-day and interval recurrence" {
     assert items[0].count == "5"
 }
 
-fn decode_external_ics(input: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Clock } {
-    let lines = dav_unfold(input).lines()
-    let zoned = false
+fn ics_external_zone(line: str) -> str {
+    let value = dav_value(line)
+    let zone = dav_tzid(line)
+    if !zone.is_empty() { zone } else if value.ends_with("Z") { "UTC" } else { "" }
+}
+
+fn ics_external_shift(line: str, days: i64) -> Option<IcsStamp> needs { std.sys.Fs, std.sys.Clock } {
+    let value = dav_value(line)
+    if value.len() < 8 || !value.is_char_boundary(8) { return .None }
+    let .Some(date) = ics_date(value[0..8]) else { return .None }
+    let prefix = line[0..(line.len() - value.len())].clone()
+    let shifted = "${prefix}${ics_basic(std.time.add_days(date, days))}${value[8..value.len()]}"
+    dav_stamp(shifted)
+}
+
+fn ics_wall_slot(e: Event, d: std.time.Date, interval: i64) -> bool {
+    let delta = std.time.days_from_civil(d) - std.time.days_from_civil(e.date)
+    if delta < 0 { return false }
+    if e.repeat == "daily" { return delta % interval == 0 }
+    if e.repeat == "weekly" {
+        if (delta + quick_weekday(e.date)) / 7 % interval != 0 { return false }
+        if e.days.is_empty() { return delta % 7 == 0 }
+        let names = ["MO","TU","WE","TH","FR","SA","SU"]
+        return e.days.split(",").contains(names[quick_weekday(d).to_u64()])
+    }
+    let months = (d.year.to_i64() - e.date.year.to_i64()) * 12 + d.month.to_i64() - e.date.month.to_i64()
+    let stride = if e.repeat == "monthly" { interval } else { interval * 12 }
+    d.day == e.date.day && months % stride == 0
+}
+
+fn ics_end_span(e: Event) -> i64 {
+    if e.end_date.is_empty() { return 0 }
+    let date = try { std.time.parse_date(e.end_date)? } catch { _ => return -1 }
+    std.time.days_from_civil(date) - std.time.days_from_civil(e.date)
+}
+
+fn ics_external_component(block: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Clock } {
     let recurring = false
-    let component = false
+    let zone = ""
+    let anchor = ""
+    let finish = ""
+    let uid = ""
+    for line in block.lines() {
+        let key = dav_key(line)
+        if key == "RRULE" { recurring = true }
+        if key == "UID" { uid = ics_unescape(dav_value(line)) ?? "" }
+        if key == "DTSTART" || key == "DTEND" || key == "DUE" {
+            let current = ics_external_zone(line)
+            if key == "DTSTART" || (key == "DUE" && anchor.is_empty()) {
+                anchor = line.clone()
+                zone = current
+            } else { finish = line.clone() }
+        }
+    }
+    if zone.is_empty() {
+        let normalized = "BEGIN:VCALENDAR\n${block}END:VCALENDAR\n"
+        return decode_ics(normalized)
+    }
+    let normalized = "BEGIN:VCALENDAR\n"
+    for line in block.lines() {
+        let key = dav_key(line)
+        if key == "DTSTART" || key == "DTEND" || key == "DUE" {
+            let value = dav_value(line)
+            if ics_external_zone(line) != zone || (value.len() != 15 && value.len() != 16) { return .None }
+            if !value.is_char_boundary(15) || value[13..15] != "00" { return .None }
+            let prefix = line[0..(line.len() - value.len() - 1)].clone()
+            for part in prefix.split(";") {
+                if part != key && !part.starts_with("TZID=") && part != "VALUE=DATE-TIME" { return .None }
+            }
+            if recurring { normalized.push("${key}:${value[0..15]}\n") }
+            else {
+                let .Some(stamp) = dav_stamp(line) else { return .None }
+                normalized.push("${key}:${ics_basic(stamp.date)}T${stamp.time.replace(":", "")}00\n")
+            }
+        } else if recurring && key == "RRULE" {
+            let parts = Vec.new<str>()
+            for part in dav_value(line).split(";") {
+                if part.starts_with("UNTIL=") && part.ends_with("Z") {
+                    let value = part[6..part.len()]
+                    if value.len() != 16 || !value.is_char_boundary(15) { return .None }
+                    let .Some(stamp) = ics_stamp("DTSTART", value[0..15]) else { return .None }
+                    let .Some(seconds) = dav_wall_seconds(stamp.date, stamp.time) else { return .None }
+                    if seconds < -9223372036 || seconds > 9223372036 { return .None }
+                    let .Some(wall) = dav_zone_wall(std.time.Timestamp { ns: seconds * 1000000000 }, zone) else { return .None }
+                    parts.push("UNTIL=${wall}")
+                } else { parts.push(part.clone()) }
+            }
+            normalized.push("RRULE:${std.text.join(parts, ";")}\n")
+        } else { normalized.push("${line}\n") }
+    }
+    normalized.push("END:VCALENDAR\n")
+    let .Some(events) = decode_ics(normalized) else { return .None }
+    if !recurring { return .Some(events) }
+    if events.len() != 1 || anchor.is_empty() { return .None }
+    let source = events[0]
+    let identity = if source.id.is_empty() { uid.clone() } else { source.id.clone() }
+    if identity.is_empty() { return .None }
+    if source.count.is_empty() && source.until.is_empty() { return .None }
+    let count = if source.count.is_empty() { 0u64 } else { try { std.num.parse_u64(source.count)? } catch { _ => return .None } }
+    if count > 4096 { return .None }
+    let interval = if source.every.is_empty() { 1i64 } else {
+        (try { std.num.parse_u64(source.every)? } catch { _ => return .None }).to_i64()
+    }
+    if interval < 1 || interval > 999 { return .None }
+    let until: Option<std.time.Date> = if source.until.is_empty() { .None } else {
+        try { .Some(std.time.parse_date(source.until)?) } catch { _ => return .None }
+    }
+    let result = Vec.new<Event>()
+    let day = source.date
+    let slots = 0u64
+    let complete = false
+    let same_wall = true
+    for attempt in 0..36601 {
+        if until is .Some(last) {
+            if std.time.days_from_civil(day) > std.time.days_from_civil(last) { complete = true; break }
+        }
+        if ics_wall_slot(source, day, interval) {
+            if slots >= 4096 { return .None }
+            let delta = std.time.days_from_civil(day) - std.time.days_from_civil(source.date)
+            let .Some(start) = ics_external_shift(anchor, delta) else { return .None }
+            let instance = Event { date: start.date, time: start.time.clone(), repeat: "", until: "", every: "", days: "", count: "",
+                id: "${identity}/occurrence/${ics_basic(day)}", ..source.clone() }
+            if !finish.is_empty() {
+                let .Some(end) = ics_external_shift(finish, delta) else { return .None }
+                if std.time.days_from_civil(end.date) < std.time.days_from_civil(start.date) { return .None }
+                instance.end_time = end.time.clone()
+                instance.end_date = if std.time.days_from_civil(end.date) == std.time.days_from_civil(start.date) { "" } else { std.time.format_date(end.date) }
+            }
+            if std.time.days_from_civil(start.date) != std.time.days_from_civil(day) { same_wall = false }
+            if !result.is_empty() {
+                if instance.time != result[0].time || instance.end_time != result[0].end_time ||
+                    ics_end_span(instance) != ics_end_span(result[0]) { same_wall = false }
+            }
+            result.push(instance)
+            slots += 1
+            if count > 0 && slots == count { complete = true; break }
+        }
+        day = std.time.add_days(day, 1)
+    }
+    if !complete || result.is_empty() { return .None }
+    if same_wall {
+        let first = result[0]
+        return .Some([Event { id: identity.clone(), repeat: source.repeat.clone(), until: source.until.clone(),
+            every: source.every.clone(), days: source.days.clone(), count: source.count.clone(), ..first.clone() }])
+    }
+    .Some(result)
+}
+
+fn decode_external_ics(input: str) -> Option<Vec<Event>> needs { std.sys.Fs, std.sys.Clock } {
+    let result = Vec.new<Event>()
+    let outer = ""
+    let block = ""
+    let component = ""
     let timezone = false
     let zone_name = ""
-    let normalized = ""
-    for line in lines {
+    let calendar_open = false
+    for line in dav_unfold(input).lines() {
+        if line == "BEGIN:VCALENDAR" { calendar_open = true }
+        if line == "END:VCALENDAR" { calendar_open = false }
         if line == "BEGIN:VTIMEZONE" {
-            if timezone || component { return .None }
+            if !calendar_open || timezone || !component.is_empty() { return .None }
             timezone = true
             zone_name = ""
             continue
@@ -411,46 +609,43 @@ fn decode_external_ics(input: str) -> Option<Vec<Event>> needs { std.sys.Fs, std
             }
             continue
         }
-        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" { component = true }
-        if line == "END:VEVENT" || line == "END:VTODO" { component = false }
-        let key = dav_key(line)
-        if component && (key == "RRULE" || key == "RDATE" || key == "EXDATE" || key == "RECURRENCE-ID") {
-            recurring = true
+        if line == "BEGIN:VEVENT" || line == "BEGIN:VTODO" {
+            if !calendar_open || !component.is_empty() { return .None }
+            component = if line == "BEGIN:VEVENT" { "END:VEVENT" } else { "END:VTODO" }
+            block = "${line}\n"
+            continue
         }
-        if component && (key == "DTSTART" || key == "DTEND" || key == "DUE") {
-            let value = dav_value(line)
-            let zone = dav_tzid(line)
-            if !zone.is_empty() || value.ends_with("Z") {
-                if value.len() != 15 && value.len() != 16 { return .None }
-                for i in 0..15 {
-                    let c = value.byte(i)
-                    if (i == 8 && c != 84) || (i != 8 && (c < 48 || c > 57)) { return .None }
-                }
-                if value[13..15] != "00" { return .None }
-                let prefix = line[0..(line.len() - value.len() - 1)].clone()
-                for parameter in prefix.split(";") {
-                    if parameter != key && !parameter.starts_with("TZID=") && parameter != "VALUE=DATE-TIME" { return .None }
-                }
-                if !zone.is_empty() && value.ends_with("Z") { return .None }
-                let .Some(stamp) = dav_stamp(line) else { return .None }
-                normalized.push("${key}:${ics_basic(stamp.date)}T${stamp.time.replace(":", "")}00\n")
-                zoned = true
-                continue
+        if !component.is_empty() {
+            block.push("${line}\n")
+            if line == component {
+                let .Some(events) = ics_external_component(block) else { return .None }
+                for event in events { result.push(event.clone()) }
+                component = ""
+                block = ""
             }
-        }
-        normalized.push("${line}\n")
+        } else { outer.push("${line}\n") }
     }
-    if timezone || (zoned && recurring) { return .None }
-    decode_ics(normalized)
+    if timezone || !component.is_empty() || decode_ics(outer).is_none() { return .None }
+    .Some(result)
 }
 
-test "External iCalendar converts a UTC timestamp and rejects zoned recurrence" {
+test "External iCalendar converts UTC and preserves mixed zoned recurrences" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
-        let prefix = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:utc\nSUMMARY:Meeting\n"
-        let suffix = "END:VEVENT\nEND:VCALENDAR\n"
-        let .Some(events) = decode_external_ics("${prefix}DTSTART:20261222T110000Z\n${suffix}") else { assert false; return }
-        assert events.len() == 1
+        let input = "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:utc\nSUMMARY:Meeting\nDTSTART:20261222T110000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:floating\nSUMMARY:Floating\nDTSTART:20261222T110000\nEND:VEVENT\nEND:VCALENDAR\n"
+        let .Some(events) = decode_external_ics(input) else { assert false; return }
+        assert events.len() == 2
         assert events[0].title == "Meeting"
-        assert decode_external_ics("${prefix}DTSTART:20261222T110000Z\nRRULE:FREQ=DAILY\n${suffix}").is_none()
+        assert events[1].title == "Floating"
     }
+}
+
+test "iCalendar maps display alarms and rejects unsupported triggers" {
+    let date = std.time.parse_date("2026-12-22")?
+    let event = Event { date, title: "Review", time: "09:00", reminder: "90" }
+    let encoded = encode_ics([event])
+    assert encoded.contains("BEGIN:VALARM")
+    assert encoded.contains("TRIGGER:-PT90M")
+    let .Some(rows) = decode_ics(encoded) else { assert false; return }
+    assert rows[0].reminder == "90"
+    assert decode_ics(encoded.replace("TRIGGER:-PT90M", "TRIGGER;RELATED=END:-PT90M")).is_none()
 }

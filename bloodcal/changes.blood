@@ -1,0 +1,23 @@
+namespace bloodcal
+
+fn draw_changes(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.StyleId, body: ui.StyleId) {
+    v.text("changes-heading", "Meeting updates", heading)
+    if s.changes.is_empty() {
+        v.text_box("changes-empty", "No unread meeting updates.", .Fill, .Hug, body)
+    }
+    for change in s.changes {
+        let kind = match change.kind {
+            "moved" => "Rescheduled",
+            "cancelled" => "Cancelled",
+            "guest-declined" => "Guest declined",
+            _ => "Meeting update"
+        }
+        v.text_box("change-${change.id}", "${kind} · ${change.title}", .Fill, .Hug, body)
+        let detail = if change.kind == "moved" { "${change.before} → ${change.after}" }
+            else if change.kind == "guest-declined" { "${change.guest} · ${change.before}" }
+            else { change.before }
+        v.text_box("detail-${change.id}", detail, .Fill, .Hug, body)
+        v.button_box("dismiss-${change.id}", "Dismiss", .Hug, .Hug, button, .DismissChange(change.id.clone()))
+    }
+    v.button_box("changes-back", "Back to calendar", .Hug, .Hug, button, .Cancel)
+}
