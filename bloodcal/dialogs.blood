@@ -39,7 +39,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             let base = State {
                 day: d, now: s.now, minute: s.minute, view: s.view, theme: s.theme.clone(),
                 local: [], editor: new_editor(d), prefs: s.prefs.clone(), linked: s.linked,
-                zone_labels: s.zone_labels.clone(), unanswered: s.unanswered,
+                zone_labels: s.zone_labels.clone(), forecast: s.forecast.clone(), unanswered: s.unanswered,
                 selected: if s.calendar_day.is_some() { s.calendar_index } else { s.selected },
                 events: if s.calendar_day.is_some() { s.calendar_rows.clone() } else { s.events.clone() },
             }
@@ -86,7 +86,7 @@ fn shortcut_guide(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui
                         0 => ["T|Today", "H / L|Previous or next period", "B / W|Previous or next day", "J / K|Next or previous event", "1 – 5|Switch calendar view", "Ctrl + = / −|Zoom timeline"]
                         1 => ["N|New event", "Q|Quick create", "Enter|Open event", "Ctrl + Enter|Save", "Backspace|Review deletion", "Shift + J|Join meeting"]
                         2 => ["/|Search", "F|Upcoming events", "X|Tasks", "I|Invitations", "R|Reminders", "Ctrl + K|Commands"]
-                        _ => ["G|Connections", "F5|Refresh", ",|Preferences", "F11|Fullscreen", "F1|Keyboard shortcuts", "Esc|Go back"]
+                        _ => ["G|Connections", "S|Toggle sidebar", "F5|Refresh", ",|Preferences", "F11|Fullscreen", "Esc|Go back"]
                     }
                     v.col("section-${section}", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
                         v.text("name", names[section], label)

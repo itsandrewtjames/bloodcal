@@ -134,6 +134,10 @@ def walk(node):
         yield from walk(child)
 assert any(n.get("app_id") == "bloodcal" and n.get("pid") == int(sys.argv[1]) for n in walk(json.load(sys.stdin))), "BloodCal window missing"
 ' "$app"
+key s
+wait_text 'Show agenda'
+key s
+wait_text 'Nothing scheduled'
 key 1
 wait_text 'London'
 wtype -s 200 -M ctrl -s 80 -k equal -m ctrl -s 500
@@ -141,6 +145,7 @@ python3 - "$XDG_DATA_HOME/bloodcal/preferences.json" <<'PY'
 import json, sys
 settings = json.load(open(sys.argv[1]))
 assert settings["hour_height"] == 72 and settings["week_start"] == 6, settings
+assert settings["agenda_mode"] == 1, settings
 PY
 key 3
 key x

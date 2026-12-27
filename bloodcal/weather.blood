@@ -8,11 +8,39 @@ struct ForecastDays {
 @derive(std.Json)
 struct Forecast { daily: ForecastDays }
 
-fn forecast_units(raw: str, day: std.time.Date, fahrenheit: bool) -> Option<str> {
+fn decode_days(raw: str) -> Option<ForecastDays> {
     let f = try { std.json.decode<Forecast>(raw)? } catch { _ => return .None }
     let days = f.daily
     let n = days.time.len()
     if n != days.temperature_2m_max.len() || n != days.temperature_2m_min.len() || n != days.weather_code.len() { return .None }
+    .Some(move days)
+}
+
+fn cached_forecast() -> Option<ForecastDays> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = data_dir() else { return .None }
+    let raw = try { std.sys.Fs.read_text(std.path.join(dir, "forecast.json"))? } catch { _ => return .None }
+    decode_days(raw)
+}
+
+fn header_weather(s: State, day: std.time.Date) -> str {
+    let .Some(days) = s.forecast else { return "" }
+    daily_high(days, day, s.prefs.fahrenheit)
+}
+
+fn daily_high(days: ForecastDays, day: std.time.Date, fahrenheit: bool) -> str {
+    let date = std.time.format_date(day)
+    for i in 0..days.time.len() {
+        if days.time[i] == date {
+            let hi = days.temperature_2m_max[i]
+            return "${whole_degrees(if fahrenheit { hi * 1.8 + 32.0 } else { hi })}°"
+        }
+    }
+    ""
+}
+
+fn forecast_units(raw: str, day: std.time.Date, fahrenheit: bool) -> Option<str> {
+    let .Some(days) = decode_days(raw) else { return .None }
+    let n = days.time.len()
     for i in 0..n {
         if days.time[i] == std.time.format_date(day) {
             let code = days.weather_code[i]
@@ -73,4 +101,9 @@ test "forecasts check array lengths and date" {
     assert (forecast_units(raw, day, true) ?? "").contains("30 to 46 °F")
     assert (forecast_units(raw, day, false) ?? "").contains("Snow")
     assert forecast_units(raw, std.time.add_days(day, 1), false).is_none()
+    let .Some(days) = decode_days(raw) else { assert false; return }
+    assert daily_high(days, day, false) == "8°"
+    assert daily_high(days, day, true) == "46°"
+    assert daily_high(days, std.time.add_days(day, 1), false).is_empty()
+    assert decode_days("{\"daily\":{\"time\":[],\"temperature_2m_min\":[],\"temperature_2m_max\":[5],\"weather_code\":[]}}").is_none()
 }

@@ -40,12 +40,15 @@ The calendar stays visible behind dialogs. Press Escape to go back. Click outsid
 | Connections, show or hide accounts, sync | G, then C or Enter |
 | Review or snooze reminders | R |
 | Zoom the day and week timeline | Ctrl+= or Ctrl+− |
+| Show or hide the agenda sidebar | S |
 | Commands or settings | Ctrl+K or comma |
 | Help, refresh, or fullscreen | F1, F5, F11 |
 
 Press Q and type `Team lunch tomorrow at 12pm`. Review the proposed event and save it. Drag a calendar item to preview a change before saving. For a repeating local item, open it to choose one occurrence, this and following occurrences, or the entire series.
 
 Use **I** for unanswered invitations and **G** for meeting updates. Search includes cached entries beyond the current year. Settings control the startup view, first weekday, week length, timeline scale, second time zone, temperature units, duplicate meetings, completed tasks and reminders.
+
+The agenda opens alongside Day, Week and Month on wide displays. Close it with **×** and bring it back with **Show agenda** or **S**. BloodCal remembers your choice. Use **Menu → Calendar connections** or **G** to manage sources.
 
 Drag left or right across the date heading to change periods. In Day and Week, drag the bottom edge of a single-day timed event to preview a new end time in 15-minute increments. The handle appears on editable blocks at least 24 points high.
 
@@ -128,7 +131,7 @@ The default Linux install adds the calendar button when the Omarchy shell is run
 
 The widget reads `bloodcal widget upcoming` when opened and every minute while visible. Its JSON can contain private titles and meeting links. Tasks show incomplete items due in the seven-day window.
 
-To fetch a forecast, run `bloodcal weather LATITUDE LONGITUDE`. This sends those coordinates to Open-Meteo. The Weather button reads the cached forecast.
+To fetch a forecast, run `bloodcal weather LATITUDE LONGITUDE`. This sends those coordinates to Open-Meteo. Day and Week show cached highs next to each date. Click a temperature to see the forecast for that date. The agenda also has a Weather button for the selected day.
 
 ## Verification
 

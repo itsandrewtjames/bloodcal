@@ -4,7 +4,7 @@ namespace bloodcal
 struct Preferences {
     hidden: Vec<str> = []
     week_start: u64 = 0
-    hour_height: u64 = 48
+    hour_height: u64 = 84
     second_zone: str = ""
     fahrenheit: bool = false
     week_days: u64 = 7
@@ -15,6 +15,7 @@ struct Preferences {
     hide_done: bool = false
     quiet: str = ""
     connected: bool = false
+    agenda_mode: u64 = 0
 }
 
 fn read_prefs() -> Preferences needs { std.sys.Fs, std.sys.Env } {
@@ -23,8 +24,9 @@ fn read_prefs() -> Preferences needs { std.sys.Fs, std.sys.Env } {
         let text = std.sys.Fs.read_text(std.path.join(dir, "preferences.json"))?
         std.json.decode<Preferences>(text)?
     } catch { _ => return Preferences {} }
+    if result.agenda_mode > 2 { result.agenda_mode = 0 }
     if result.week_start > 6 { result.week_start = 0 }
-    if result.hour_height < 36 || result.hour_height > 96 { result.hour_height = 48 }
+    if result.hour_height < 36 || result.hour_height > 96 { result.hour_height = Preferences {}.hour_height }
     if result.default_view < 1 || result.default_view > 5 { result.default_view = 3 }
     if result.week_days != 3 && result.week_days != 5 && result.week_days != 7 { result.week_days = 7 }
     result
@@ -106,7 +108,7 @@ fn draw_palette(s: State, mut v: ui.View<Msg>, heading: ui.StyleId, button: ui.S
     v.text("commands-title", "Commands", heading)
     v.text_field("command", "Find a command", s.query, ui.FieldSpec { style: button }, { move c => Msg.Query(move c) })
     v.scroll("command-list", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
-        let options = ["New event","Quick create","New task","Search","Tasks","Upcoming events","Today","Day","Week","Month","Year","Big year","Preferences","Keyboard shortcuts"]
+        let options = ["New event","Quick create","New task","Search","Tasks","Upcoming events","Today","Day","Week","Month","Year","Big year","Preferences","Keyboard shortcuts","Calendar connections","Refresh","Weather"]
         let first = true
         for i in 0..options.len() {
             let name = options[i]

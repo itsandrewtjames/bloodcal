@@ -6,7 +6,7 @@ enum Msg {
     New, NewTask, Edit(u64), Toggle(u64), Editor(EditMsg), Save, Delete, Confirm,
     Cancel, Query(ui.FieldChange), Scope(bool), Following, Tick, Refresh, Link, Full,
     Step(i64), Open, Destination(u64), RemoveSelected,
-    Reply(str), SendReply, EditLinked, Join, Weather, Quick, Preview, Drop(u64, std.time.Date, i64), SyncCalendars
+    Reply(str), SendReply, EditLinked, Join, DayWeather(std.time.Date), ToggleAgenda(bool), Quick, Preview, Drop(u64, std.time.Date, i64), SyncCalendars
 }
 
 struct State {
@@ -22,6 +22,7 @@ struct State {
     zone_input: ui.TextField = ui.TextField {}
     zone_labels: Vec<str> = []
     minute: i64 = 0
+    forecast: Option<ForecastDays> = .None
     prefs: Preferences = Preferences {}
     now: std.time.Date
     theme: ui.Theme
@@ -53,6 +54,7 @@ struct State {
 }
 
 fn refresh(mut s: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    s.forecast = cached_forecast()
     s.zone_labels = []
     if s.view <= 2 && !s.prefs.second_zone.is_empty() {
         s.zone_labels = secondary_hours(s.day, s.prefs.second_zone)
@@ -243,7 +245,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
     if !(msg is .Tick) && !(msg is .SyncPoll) && !(msg is .Editor(_)) {
         if s.panel.is_empty() && s.calendar_day.is_none() &&
             !(msg is .Move(_)) && !(msg is .View(_)) && !(msg is .Period(_)) &&
-            !(msg is .Step(_)) && !(msg is .Today) && !(msg is .Refresh) {
+            !(msg is .Step(_)) && !(msg is .Today) && !(msg is .Refresh) && !(msg is .ToggleAgenda(_)) && !(msg is .DayWeather(_)) {
             s.calendar_day = .Some(s.day)
             s.calendar_index = s.selected
             s.calendar_rows = s.events.clone()
@@ -281,8 +283,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 6 => .Today
                 12 => .Panel("prefs")
                 13 => .Panel("help")
+                14 => .Panel("connection")
+                15 => .Refresh
+                16 => .DayWeather(s.day)
                 _ => .View(i-6)
             }
+            if i == 15 || i == 16 { close_panel(mut s) }
             cmds.send(move action)
         }
         .Today => { s.day = bloodcal.calendar.today(); s.now = s.day; close_panel(mut s) }
@@ -475,8 +481,16 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
                 if !open_meeting(url) { s.notice = "Could not open the meeting." }
             }
         }
-        .Weather => s.notice = weather_report(s.day)
+        .DayWeather(day) => {
+            if s.panel == "commands" { close_panel(mut s) }
+            s.notice = weather_report(day)
+        }
+        .ToggleAgenda(visible) => {
+            s.prefs.agenda_mode = if visible { 1 } else { 2 }
+            if !write_prefs(s.prefs) { s.notice = "Could not save sidebar preference." }
+        }
         .Refresh => {
+            if s.panel == "commands" { close_panel(mut s) }
             s.fetched = ""
             if data_dir() is .Some(dir) {
                 s.feeds = subscribed_events(dir)

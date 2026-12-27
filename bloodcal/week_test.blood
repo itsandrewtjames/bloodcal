@@ -1,0 +1,42 @@
+namespace bloodcal
+
+fn week_test_draw(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        time_event(s, mut v, 0, 84.0, false, 60, { ev => view_timeline_drop(ev, 0, s.day, 0, 7, 0, 1, 600, 360, 84.0) })
+    }
+}
+
+fn week_test_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Edit(i) => s.notice = "edit-${i}"
+        .Drop(i, day, hour) => s.notice = "drop-${i}-${hour}"
+        .Resize(i, duration) => s.notice = "resize-${i}-${duration}"
+        _ => ()
+    }
+    move cmds
+}
+
+test "week event title and time both click to edit, drag to move, and resize from the bottom" {
+    let date = std.time.parse_date("2026-12-26")?
+    let e = Event { date, title: "Planning", time: "10:00", end_time: "11:00" }
+    let s = State { view: 2, prefs: Preferences { hour_height: 84 }, day: date, now: date, theme: dark_palette(), local: [], events: [e], editor: new_editor(date) }
+    let win = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let scene = ui.Scene.open<Msg>(64u64, 200.0, 200.0)
+    scene.prefer(.Instant)
+    let _ = scene.step_with(s, mut win, text, week_test_draw)
+    scene.input_with(mut s, .Down { x: 25.0, y: 33.0 }, week_test_draw, week_test_on)
+    assert scene.is_dragging()
+    scene.input_with(mut s, .Up { x: 25.0, y: 33.0 }, week_test_draw, week_test_on)
+    assert s.notice == "edit-0"
+    let _ = scene.step_with(s, mut win, text, week_test_draw)
+    scene.input_with(mut s, .Down { x: 25.0, y: 46.0 }, week_test_draw, week_test_on)
+    scene.input_with(mut s, .Move { x: 28.0, y: 130.0 }, week_test_draw, week_test_on)
+    scene.input_with(mut s, .Up { x: 28.0, y: 130.0 }, week_test_draw, week_test_on)
+    assert s.notice == "drop-0-11"
+    let _ = scene.step_with(s, mut win, text, week_test_draw)
+    scene.input_with(mut s, .Down { x: 25.0, y: 81.0 }, week_test_draw, week_test_on)
+    scene.input_with(mut s, .Move { x: 25.0, y: 102.0 }, week_test_draw, week_test_on)
+    scene.input_with(mut s, .Up { x: 25.0, y: 102.0 }, week_test_draw, week_test_on)
+    assert s.notice == "resize-0-75"
+}
