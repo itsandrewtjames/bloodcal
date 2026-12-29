@@ -2,7 +2,7 @@ namespace bloodcal
 
 fn week_test_draw(s: State, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        time_event(s, mut v, 0, 84.0, false, 60, { ev => view_timeline_drop(ev, 0, s.day, 0, 7, 0, 1, 600, 360, 84.0) })
+        time_event(s, mut v, 0, 84.0, false, 60, 84.0, { ev => view_timeline_drop(ev, 0, s.day, 0, 7, 0, 1, 600, 360, 84.0) })
     }
 }
 

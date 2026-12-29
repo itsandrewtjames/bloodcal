@@ -181,7 +181,7 @@ fn draw_surface(s: State, mut v: ui.View<Msg>, interactive: bool) {
                 v.button_box("next", "›", .Fixed { pt: 29.0 }, .Fixed { pt: 29.0 }, arrow, .Period(1))
                 v.button_box("today", "Today", .Hug, .Hug, button, .Today)
                 if single_row {
-                    v.spacer("title-gap", .Fixed { pt: 6.0 }, .Hug)
+                    v.spacer("title-gap", .Fill, .Hug)
                     view_switcher(s, mut v, tab, quiet)
                     v.spacer("flex", .Fill, .Hug)
                 }
@@ -192,7 +192,9 @@ fn draw_surface(s: State, mut v: ui.View<Msg>, interactive: bool) {
                     if v.width() < 1160.0 || v.width() > 1240.0 { v.button_box("quick", "Quick add", .Hug, .Hug, quiet, .Quick) }
                     v.button_box("search", "Search", .Hug, .Hug, quiet, .Panel("search"))
                 }
-                v.button_box("new", "+", .Fixed { pt: 34.0 }, .Fixed { pt: 30.0 }, arrow, .New)
+                if v.width() >= 1360.0 {
+                    v.button_box("new", "New event", .Hug, .Hug, active, .New)
+                } else { v.button_box("new", "+", .Fixed { pt: 34.0 }, .Fixed { pt: 30.0 }, arrow, .New) }
                 if s.view <= 3 && !rail {
                     v.button_box("agenda", "Show agenda", .Hug, .Hug, button, .ToggleAgenda(true))
                 }

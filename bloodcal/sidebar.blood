@@ -109,18 +109,23 @@ test "list search matches title location and calendar without case sensitivity" 
 }
 
 fn day_agenda(s: State, mut v: ui.View<Msg>, button: ui.StyleId, label: ui.StyleId) {
-    let panel = v.style(ui.Style { bg: .Some(blend(s.theme.bg, s.theme.surface, 0.55)), radius: 14.0, pad: ui.Insets.all(16.0) })
+    let panel = v.style(ui.Style { bg: .Some(blend(s.theme.bg, s.theme.surface, 0.55)), radius: 10.0, pad: ui.Insets.all(16.0) })
     let title = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font { size_pt: 21.0 } })
     let detail = v.style(ui.Style { color: .Some(blend(s.theme.text, s.theme.bg, 0.22)), font: ui.Font { size_pt: 13.0 } })
     let d = s.day
-    v.col("day-agenda", ui.Box { w: if v.width() < 850.0 { .Fill } else { .Fixed { pt: if v.width() > 1550.0 { 310.0 } else { 276.0 } } }, h: .Fill, style: panel, gap: 12.0 }) { mut v =>
+    v.col("day-agenda", ui.Box { w: if v.width() < 850.0 { .Fill } else { .Fixed { pt: if v.width() >= 2200.0 { 344.0 } else if v.width() > 1550.0 { 310.0 } else { 276.0 } } }, h: .Fill, style: panel, gap: 12.0 }) { mut v =>
         v.row("agenda-heading", ui.Box { w: .Fill, align: .Center }) { mut v =>
             v.text_box("weekday", if bloodcal.calendar.same_day(d, s.now) { "Today" } else { std.time.weekday_long(std.time.weekday(d)) }, .Fill, .Hug, label)
             v.button_box("close-agenda", "×", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, button, .ToggleAgenda(false))
         }
         v.text("date", "${std.time.month_long(d.month)} ${d.day.to_i64()}", title)
+        v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            if s.view == 1 { v.button_box("week", "Show week", .Fill, .Hug, button, .View(2)) }
+            else { v.button_box("open", "Open day", .Fill, .Hug, button, .Pick(d)) }
+            v.button_box("task", "New task", .Fill, .Hug, button, .NewTask)
+        }
         let conditions = header_weather(s, d)
-        v.button_box("weather", if conditions.is_empty() { "Weather" } else { "Weather  ${conditions}" }, .Fill, .Hug, button, .DayWeather(d))
+
         v.scroll("items", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
             let count = view_count(s.events, d)
             if count == 0 { v.text("free", "Nothing scheduled", detail) }
@@ -136,19 +141,30 @@ fn day_agenda(s: State, mut v: ui.View<Msg>, button: ui.StyleId, label: ui.Style
                     }
                     later += 1
                 }
-                let date = if delta == 0 { "" } else { "${std.time.month_short(e.date.month)} ${e.date.day.to_i64()}   ·   " }
                 let time = if e.all_day { "All day" } else if e.end_time.is_empty() { e.time.clone() } else { "${e.time} – ${e.end_time}" }
                 let color = view_event_color(e, s.theme)
-                let item = v.style(ui.Style { color: .Some(event_ink(color, s.theme)), bg: .Some(blend(s.theme.bg, color, if s.selected == i { 0.22 } else { 0.105 })), hover_bg: .Some(s.theme.border), pressed_bg: .Some(s.theme.bg), text_align: .Some(.Left), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(10.0, 8.0), radius: 7.0, clip_children: true })
-                v.col("entry-${i}", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
-                    v.text("time", "${date}${time}", detail)
-                    v.button_box("event", e.title, .Fill, .Hug, item, .Edit(i))
+                let item = v.style(ui.Style {
+                    bg: .Some(if s.selected == i { blend(s.theme.bg, color, 0.13) } else { ui.Color.clear() }),
+                    hover_bg: .Some(s.theme.surface), pressed_bg: .Some(s.theme.subtle),
+                    pad: ui.Insets.xy(9.0, 8.0), radius: 6.0, clip_children: true,
+                })
+                let name = v.style(ui.Style { color: .Some(s.theme.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), clip_children: true })
+                let dot = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+                v.col("entry-${i}", ui.Box { w: .Fill, gap: 5.0, style: item }) { mut v =>
+                    v.on_click(.Edit(i))
+                    v.row("when", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        v.rect("calendar", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+                        if delta > 0 {
+                            v.text("date", "${std.time.month_short(e.date.month)} ${e.date.day.to_i64()}", detail)
+                            v.spacer("gap", .Fill, .Hug)
+                        }
+                        v.text("time", time, detail)
+                    }
+                    v.text_box("event", e.title, .Fill, .Hug, name)
                 }
             }
         }
-        if s.view == 1 { v.button_box("week", "Show week", .Fill, .Hug, button, .View(2)) }
-        else { v.button_box("open", "Open day", .Fill, .Hug, button, .Pick(d)) }
-        v.button_box("task", "+ New task", .Fill, .Hug, button, .NewTask)
+        v.button_box("weather", if conditions.is_empty() { "Weather" } else { "Weather  ${conditions}" }, .Fill, .Hug, button, .DayWeather(d))
         v.button_box("connections", "Calendar settings", .Fill, .Hug, button, .Panel("connection"))
     }
 }
