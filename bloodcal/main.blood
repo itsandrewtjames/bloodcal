@@ -218,8 +218,16 @@ fn move_period(day: std.time.Date, view: u64, n: i64) -> std.time.Date {
     else { std.time.add_months(day, 12 * n) }
 }
 
+// Follow local midnight (including after sleep) only while viewing today.
+// An open panel keeps its snapshot and editor until close_panel refreshes it.
+fn update_day(mut s: State, today: std.time.Date) -> bool {
+    if bloodcal.calendar.same_day(s.now, today) { return false }
+    if bloodcal.calendar.same_day(s.day, s.now) { s.day = today }
+    s.now = today
+    true
+}
+
 fn tick(mut s: State) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
-    s.now = bloodcal.calendar.today()
     s.minute = reminder_now() % 1440
     s.ticks += 1
     if s.panel.is_empty() && s.linked && s.ticks % 4 == 0 {
@@ -539,6 +547,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
         }
         .Tick => {
             s.theme = palette()
+            if update_day(mut s, bloodcal.calendar.today()) {
+                s.minute = reminder_now() % 1440
+                if s.panel.is_empty() { refresh(mut s) }
+            }
             // Keep reminder and provider work on its original 30-second cadence.
             if s.theme_ticks == 0 { tick(mut s) }
             s.theme_ticks = (s.theme_ticks + 1) % 30
@@ -554,7 +566,8 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let action = args.len() == 2 && (args[0] == "--reminder-open" || args[0] == "--reminder-join" || args[0] == "--reminder-snooze")
-        let day = bloodcal.calendar.today()
+        let d = bloodcal.calendar.today()
+        let day = d
         if action {
             // Never accept a meeting URL from a notification. Match a recent receipt
             // and look the exact occurrence up again in the current calendar cache.
@@ -587,7 +600,6 @@ pub fn main() -> u8 {
             .Exit(code) => return code
             .Window(items) => move items
         }
-        let d = bloodcal.calendar.today()
         let prefs = read_prefs()
         let state = State { view: prefs.default_view, prefs: prefs.clone(), day: day, now: d, theme: palette(), local: move events, editor: new_editor(day) }
         state.task_lists = load_task_lists()
@@ -622,4 +634,33 @@ pub fn main() -> u8 {
             0u8
         }
     }
+}
+
+test "today follows midnight and catches up after sleep without changing a draft" {
+    let last = std.time.parse_date("2026-12-31")?
+    let next = std.time.parse_date("2027-01-01")?
+    let wake = std.time.parse_date("2027-01-04")?
+    let s = State { day: last, now: last, theme: dark_palette(), local: [], editor: new_editor(last) }
+    assert !update_day(mut s, last)
+    assert update_day(mut s, next)
+    assert bloodcal.calendar.same_day(s.day, next)
+    assert bloodcal.calendar.same_day(s.now, next)
+    s.panel = "edit"
+    s.editor = new_editor(next)
+    s.editor.title.set("Draft")
+    assert update_day(mut s, wake)
+    assert bloodcal.calendar.same_day(s.day, wake)
+    assert s.panel == "edit" && s.editor.title.value == "Draft"
+    assert bloodcal.calendar.same_day(s.editor.original.date, next)
+}
+
+test "midnight preserves a browsed date while moving the today marker" {
+    let last = std.time.parse_date("2026-12-28")?
+    let next = std.time.parse_date("2026-12-29")?
+    let picked = std.time.parse_date("2027-01-15")?
+    let s = State { day: picked, now: last, theme: dark_palette(), local: [], editor: new_editor(picked) }
+    assert update_day(mut s, next)
+    assert bloodcal.calendar.same_day(s.day, picked)
+    assert bloodcal.calendar.same_day(s.now, next)
+    assert !update_day(mut s, next)
 }
